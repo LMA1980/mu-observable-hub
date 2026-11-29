@@ -1913,7 +1913,7 @@ dependencies = [
 [[package]]
 name = "mu-auth"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/mu-auth.git?rev=0c8970657f3e0f2f2921ee65ed754183b9e06a47#0c8970657f3e0f2f2921ee65ed754183b9e06a47"
+source = "git+https://github.com/LMA1980/mu-auth.git?rev=d496e3a2679950ee3346c12080f3997d972a32fa#d496e3a2679950ee3346c12080f3997d972a32fa"
 dependencies = [
  "hex",
  "hmac 0.12.1",

@@ -32,7 +32,7 @@ name = "mu-observable-cli"
 path = "src/bin/muobserve_cli.rs"
 
 [dependencies]
-mu-auth = { git = "https://github.com/LMA1980/mu-auth.git", rev = "0c8970657f3e0f2f2921ee65ed754183b9e06a47", default-features = false, features = ["std", "github-oauth"] }
+mu-auth = { git = "https://github.com/LMA1980/mu-auth.git", rev = "d496e3a2679950ee3346c12080f3997d972a32fa", default-features = false, features = ["std", "github-oauth"] }
 mu-observable-ipc = { git = "https://github.com/LMA1980/mu-observable-ipc.git", branch = "main" }
 mu-ci-isolation = { git = "https://github.com/LMA1980/mu-ci-isolation.git", branch = "main" }
 duckdb = { version = "=1.2.2", default-features = false }

@@ -1678,9 +1678,11 @@ async fn handle_get_logs(
     headers: HeaderMap,
     q_res: Result<Query<LogsQueryParams>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
-    if let Err(resp) = authorize_http_request(&*auth, &headers, ObsPermission::LogsRead) {
-        return *resp;
-    }
+    let ctx = match authorize_http_request(&*auth, &headers, ObsPermission::LogsRead) {
+        Ok(ctx) => ctx,
+        Err(resp) => return *resp,
+    };
+    let redactor = PrivacyRedactor::for_unredacted_read(ctx.has_unredacted_read());
     let Query(params) = match q_res {
         Ok(q) => q,
         Err(e) => return json_error_response(StatusCode::BAD_REQUEST, &e.to_string()),
@@ -1739,7 +1741,7 @@ async fn handle_get_logs(
     let from_ns = params.from.map(|f| f.max(0).saturating_mul(1_000_000));
     let to_ns = params.to.map(|t| t.max(0).saturating_mul(1_000_000));
 
-    match query_sanitized_logs_paginated(
+    match query_sanitized_logs_paginated_with_redactor(
         &store,
         &sev_norm,
         min_sev_range,
@@ -1751,6 +1753,7 @@ async fn handle_get_logs(
         to_ns,
         before_cursor,
         limit,
+        &redactor,
     ) {
         Ok(resp) => no_store_json(StatusCode::OK, &resp),
         Err(e) => json_error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
@@ -1763,14 +1766,16 @@ async fn handle_get_job_log(
     headers: HeaderMap,
     AxumPath(job_id): AxumPath<String>,
 ) -> Response {
-    if let Err(resp) = authorize_http_request(&*auth, &headers, ObsPermission::LogsRead) {
-        return *resp;
-    }
+    let ctx = match authorize_http_request(&*auth, &headers, ObsPermission::LogsRead) {
+        Ok(ctx) => ctx,
+        Err(resp) => return *resp,
+    };
     if let Err(msg) = validate_safe_filter_token(&job_id) {
         return json_error_response(StatusCode::BAD_REQUEST, msg);
     }
 
-    match query_sanitized_job_log(&store, &job_id) {
+    let redactor = PrivacyRedactor::for_unredacted_read(ctx.has_unredacted_read());
+    match store.query_sanitized_job_log_with_redactor(&job_id, &redactor) {
         Ok(Some(body)) => (
             StatusCode::OK,
             [
@@ -1905,11 +1910,77 @@ pub fn query_sanitized_logs_paginated(
     limit: usize,
 ) -> Result<LogsQueryResponse, MuObserveError> {
     let redactor = PrivacyRedactor::new();
+    query_sanitized_logs_paginated_with_redactor(
+        store,
+        severity_label,
+        sev_range,
+        service_filter,
+        trace_id_filter,
+        job_id_filter,
+        token_query,
+        from_ns,
+        to_ns,
+        before,
+        limit,
+        &redactor,
+    )
+}
+
+/// Queries `v_logs` with optional keyset cursor pagination (`before`), selecting privacy masking
+/// vs credential-only scrubbing from `auth_ctx.has_unredacted_read()`.
+#[allow(clippy::too_many_arguments)]
+pub fn query_sanitized_logs_paginated_for_auth(
+    store: &HotDuckDbStore,
+    severity_label: &str,
+    sev_range: Option<(i32, i32, &str)>,
+    service_filter: Option<&str>,
+    trace_id_filter: Option<&str>,
+    job_id_filter: Option<&str>,
+    token_query: Option<&str>,
+    from_ns: Option<i64>,
+    to_ns: Option<i64>,
+    before: Option<LogPageCursor>,
+    limit: usize,
+    auth_ctx: &crate::server::auth::AuthContext,
+) -> Result<LogsQueryResponse, MuObserveError> {
+    let redactor = PrivacyRedactor::for_unredacted_read(auth_ctx.has_unredacted_read());
+    query_sanitized_logs_paginated_with_redactor(
+        store,
+        severity_label,
+        sev_range,
+        service_filter,
+        trace_id_filter,
+        job_id_filter,
+        token_query,
+        from_ns,
+        to_ns,
+        before,
+        limit,
+        &redactor,
+    )
+}
+
+/// Queries `v_logs` with optional keyset cursor pagination (`before`) using an explicit [`PrivacyRedactor`].
+#[allow(clippy::too_many_arguments)]
+pub fn query_sanitized_logs_paginated_with_redactor(
+    store: &HotDuckDbStore,
+    severity_label: &str,
+    sev_range: Option<(i32, i32, &str)>,
+    service_filter: Option<&str>,
+    trace_id_filter: Option<&str>,
+    job_id_filter: Option<&str>,
+    token_query: Option<&str>,
+    from_ns: Option<i64>,
+    to_ns: Option<i64>,
+    before: Option<LogPageCursor>,
+    limit: usize,
+    redactor: &PrivacyRedactor,
+) -> Result<LogsQueryResponse, MuObserveError> {
     let bounded_limit = limit.clamp(1, 500);
 
     let (mut logs, has_more, total_matched) =
         if let Some(tq) = token_query.map(str::trim).filter(|s| !s.is_empty()) {
-            store.search_logs_by_token_paginated(
+            store.search_logs_by_token_paginated_with_redactor(
                 tq,
                 sev_range,
                 service_filter,
@@ -1919,11 +1990,12 @@ pub fn query_sanitized_logs_paginated(
                 to_ns,
                 before,
                 bounded_limit,
+                redactor,
             )?
         } else {
             query_v_logs_rows(
                 store,
-                &redactor,
+                redactor,
                 sev_range,
                 service_filter,
                 trace_id_filter,

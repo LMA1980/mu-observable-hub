@@ -1467,3 +1467,185 @@ async fn test_subsystems_http_reflects_active_runtime_problem_and_scopes_platfor
     assert_eq!(restored_dto.state, SubsystemHealthState::Degraded);
     assert_eq!(restored_dto.mode, SubsystemOverrideMode::Auto);
 }
+
+#[tokio::test]
+async fn test_logs_http_redaction_gated_by_obs_unredacted_read() {
+    use mu_auth::SUPER_OPERATOR_ROLE_ID;
+    use mu_observable_hub::LogsQueryResponse;
+    use mu_observable_ipc::OtelLogEntry;
+
+    let store = HotDuckDbStore::open_in_memory().expect("open store");
+    let now_ns = 1_700_000_500_000_000_000i64;
+    store
+        .insert_logs(&[
+            OtelLogEntry {
+                timestamp_unix_nano: now_ns,
+                trace_id: "trace-unredacted-1".into(),
+                span_id: "span-unredacted-1".into(),
+                severity_number: 17,
+                severity_text: "ERROR".into(),
+                service_name: "mu-ci-worker".into(),
+                node_id: "worker-riscv64.corp.internal".into(),
+                body: "cargo compile error at /Users/builder/workspace/src/lib.rs:99 connecting to https://10.20.30.40:8443/crates/new Authorization: Bearer secret-bearer-val token=ghp_secretpat999".into(),
+                attributes_json: r#"{"manifest_path":"/var/lib/mu-ci/work/Cargo.toml","api_key":"secret-attr-key"}"#.into(),
+                job_id: Some("job-unredacted-1".into()),
+                stage_id: Some("build".into()),
+            },
+        ])
+        .expect("insert log");
+
+    let ingress = IngressEngine::new(store.clone(), "node-a".into());
+    let verifier = Arc::new(MuAuthFolioVerifier::public_status_only(Some(
+        "edge-secret-logs",
+    )));
+    verifier.bind_principal("base-viewer", 1, &["viewer"], RoleLeases::default());
+    verifier.bind_principal(
+        "super-op",
+        1,
+        &["viewer", SUPER_OPERATOR_ROLE_ID],
+        RoleLeases::default(),
+    );
+    verifier
+        .activate_timed_role("super-op", SUPER_OPERATOR_ROLE_ID, true, epoch_ms_now())
+        .expect("super-operator activated");
+
+    let auth: Arc<dyn ObsAuthVerifier> = verifier;
+    let router = build_console_api_router_with_auth(store, ingress, auth);
+
+    // 1. Anonymous caller fails closed (401) on /api/obs/v1/logs
+    let anon_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/obs/v1/logs")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(anon_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Baseline authenticated viewer sees <path-redacted>, masked IP, short hostname, and scrubbed secrets
+    for uri in ["/api/obs/v1/logs", "/api/obs/v1/logs?q=cargo"] {
+        let viewer_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(uri)
+                    .header(HEADER_PROXY_SECRET, "edge-secret-logs")
+                    .header(HEADER_FORWARDED_USER, "base-viewer")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(viewer_resp.status(), StatusCode::OK);
+        let parsed: LogsQueryResponse =
+            serde_json::from_slice(&viewer_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(parsed.logs.len(), 1);
+        let item = &parsed.logs[0];
+        assert!(item.body.contains("<path-redacted>"), "body={}", item.body);
+        assert!(!item.body.contains("/Users/builder/workspace/src/lib.rs"));
+        assert!(!item.body.contains("10.20.30.40"));
+        assert!(!item.body.contains("secret-bearer-val"));
+        assert!(!item.body.contains("ghp_secretpat999"));
+        assert_eq!(item.node_id, "worker-riscv64");
+        assert_eq!(item.attributes["manifest_path"], json!("<path-redacted>"));
+        assert_eq!(item.attributes["api_key"], json!("[REDACTED]"));
+    }
+
+    // Baseline viewer on /api/v1/jobs/{job_id}/log also receives <path-redacted>
+    let viewer_job = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/jobs/job-unredacted-1/log")
+                .header(HEADER_PROXY_SECRET, "edge-secret-logs")
+                .header(HEADER_FORWARDED_USER, "base-viewer")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(viewer_job.status(), StatusCode::OK);
+    let viewer_job_text = String::from_utf8(
+        viewer_job
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(viewer_job_text.contains("<path-redacted>"));
+    assert!(!viewer_job_text.contains("/Users/builder/workspace/src/lib.rs"));
+
+    // 3. Privileged super-operator (`obs:unredacted.read`) sees raw Cargo/compiler paths, URIs, and IPs,
+    // while credentials/secrets remain unconditionally scrubbed
+    for uri in ["/api/obs/v1/logs", "/api/obs/v1/logs?q=cargo"] {
+        let super_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(uri)
+                    .header(HEADER_PROXY_SECRET, "edge-secret-logs")
+                    .header(HEADER_FORWARDED_USER, "super-op")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(super_resp.status(), StatusCode::OK);
+        let parsed: LogsQueryResponse =
+            serde_json::from_slice(&super_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(parsed.logs.len(), 1);
+        let item = &parsed.logs[0];
+        assert!(item.body.contains("/Users/builder/workspace/src/lib.rs:99"));
+        assert!(item.body.contains("https://10.20.30.40:8443/crates/new"));
+        assert!(!item.body.contains("<path-redacted>"));
+        assert!(!item.body.contains("secret-bearer-val"));
+        assert!(!item.body.contains("ghp_secretpat999"));
+        assert!(item.body.contains("[REDACTED]"));
+        assert!(item.body.contains("token=[REDACTED]"));
+        assert_eq!(item.node_id, "worker-riscv64.corp.internal");
+        assert_eq!(
+            item.attributes["manifest_path"],
+            json!("/var/lib/mu-ci/work/Cargo.toml")
+        );
+        assert_eq!(item.attributes["api_key"], json!("[REDACTED]"));
+    }
+
+    let super_job = router
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/jobs/job-unredacted-1/log")
+                .header(HEADER_PROXY_SECRET, "edge-secret-logs")
+                .header(HEADER_FORWARDED_USER, "super-op")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(super_job.status(), StatusCode::OK);
+    let super_job_text = String::from_utf8(
+        super_job
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(super_job_text.contains("/Users/builder/workspace/src/lib.rs:99"));
+    assert!(!super_job_text.contains("secret-bearer-val"));
+    assert!(!super_job_text.contains("ghp_secretpat999"));
+}
