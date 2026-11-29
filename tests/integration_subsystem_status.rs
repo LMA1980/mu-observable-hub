@@ -1649,3 +1649,190 @@ async fn test_logs_http_redaction_gated_by_obs_unredacted_read() {
     assert!(!super_job_text.contains("secret-bearer-val"));
     assert!(!super_job_text.contains("ghp_secretpat999"));
 }
+
+#[tokio::test]
+async fn test_high_cardinality_v_metrics_heartbeat_and_subsystems_under_500ms() {
+    use mu_observable_hub::evaluate_deterministic_problems;
+    use mu_observable_ipc::OtelMetricEntry;
+    use std::time::Instant;
+
+    let _guard = ENV_LOCK.lock().await;
+    let store = HotDuckDbStore::open_in_memory().expect("open store");
+    let now_ns = 1_795_000_000_000_000_000i64;
+    let stale_ns = now_ns - 600_000_000_000;
+
+    // Seed 30,000 synthetic v_metrics rows with unique attributes_json values across
+    // healthy canonical hosts (node-a, node-b), a stale host (node-stale), and a
+    // ci_stage_child-only host (node-child-only) that must remain excluded.
+    let total_rows = 30_000usize;
+    let mut batch = Vec::with_capacity(5_000);
+    for i in 0..total_rows {
+        let (node_id, svc_name, metric_name, ts_ns, attrs) = match i % 100 {
+            0 => (
+                "node-stale",
+                "musentinel",
+                "host.cpu.utilization",
+                stale_ns,
+                format!(r#"{{"sample_id":{i},"cluster":"x100","tag":"stale-{i}"}}"#),
+            ),
+            1 => (
+                "node-child-only",
+                "musentinel",
+                "host.cpu.utilization",
+                stale_ns,
+                format!(r#"{{"execution_context":"ci_stage_child","sample_id":{i}}}"#),
+            ),
+            2..=50 => (
+                "node-a",
+                "musentinel",
+                "host.cpu.utilization",
+                if i < total_rows - 200 {
+                    stale_ns
+                } else {
+                    now_ns - 5_000_000_000
+                },
+                format!(r#"{{"sample_id":{i},"core":{},"tag":"a-{i}"}}"#, i % 8),
+            ),
+            _ => (
+                "node-b",
+                "app-telemetry",
+                "host.memory.used_bytes",
+                if i < total_rows - 200 {
+                    stale_ns
+                } else {
+                    now_ns - 10_000_000_000
+                },
+                format!(r#"{{"sample_id":{i},"core":{},"tag":"b-{i}"}}"#, i % 8),
+            ),
+        };
+        batch.push(OtelMetricEntry {
+            timestamp_unix_nano: ts_ns,
+            service_name: svc_name.into(),
+            node_id: node_id.into(),
+            metric_name: metric_name.into(),
+            metric_unit: "pct".into(),
+            value_f64: (i % 100) as f64,
+            arch: "x86_64".into(),
+            cpu_cluster: None,
+            vlen_bits: None,
+            memlock_used_bytes: None,
+            memlock_limit_bytes: None,
+            trace_id: None,
+            span_id: None,
+            attributes_json: attrs,
+        });
+        if batch.len() == 5_000 {
+            store
+                .insert_metrics_batch(&batch)
+                .expect("insert metric batch");
+            batch.clear();
+        }
+    }
+    if !batch.is_empty() {
+        store
+            .insert_metrics_batch(&batch)
+            .expect("insert trailing metric batch");
+    }
+
+    let t_det = Instant::now();
+    let det = evaluate_deterministic_problems(&store, 3600, Some(now_ns))
+        .expect("evaluate deterministic problems");
+    let det_elapsed = t_det.elapsed();
+    assert!(
+        det_elapsed < Duration::from_millis(500),
+        "evaluate_deterministic_problems took {det_elapsed:?} (> 500ms) across {total_rows} v_metrics rows"
+    );
+
+    assert!(
+        det.problems
+            .iter()
+            .any(|p| p.problem_id == "PROB-HEARTBEAT-node-stale"
+                && p.category == "heartbeat_staleness"),
+        "expected PROB-HEARTBEAT-node-stale in {:?}",
+        det.problems
+    );
+    for excluded_or_healthy in ["node-a", "node-b", "node-child-only"] {
+        let pid = format!("PROB-HEARTBEAT-{excluded_or_healthy}");
+        assert!(
+            !det.problems.iter().any(|p| p.problem_id == pid),
+            "unexpected heartbeat staleness problem {pid}"
+        );
+    }
+
+    let ingress = IngressEngine::new(store.clone(), "node-a".into());
+    let auth: Arc<dyn ObsAuthVerifier> = Arc::new(MuAuthFolioVerifier::public_status_only(Some(
+        "edge-secret-perf",
+    )));
+    let router = build_console_api_router_with_auth(store.clone(), ingress, auth);
+
+    let t_http = Instant::now();
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/obs/v1/status/subsystems")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let http_elapsed = t_http.elapsed();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        http_elapsed < Duration::from_millis(500),
+        "GET /api/obs/v1/status/subsystems took {http_elapsed:?} (> 500ms)"
+    );
+    let snap: SubsystemsStatusResponse =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let plat = snap
+        .subsystems
+        .iter()
+        .find(|s| s.id == PlatformSubsystemId::Platform)
+        .expect("platform subsystem present");
+    assert_eq!(plat.state, SubsystemHealthState::Degraded);
+
+    // Immediate write-invalidation via write_seq: inserting a fresh metric for node-stale
+    // immediately clears the 2s problem-cards cache and restores Platform -> Live.
+    let seq_before = store.write_seq();
+    store
+        .insert_metrics_batch(&[OtelMetricEntry {
+            timestamp_unix_nano: now_ns,
+            service_name: "musentinel".into(),
+            node_id: "node-stale".into(),
+            metric_name: "host.cpu.utilization".into(),
+            metric_unit: "pct".into(),
+            value_f64: 12.0,
+            arch: "x86_64".into(),
+            cpu_cluster: None,
+            vlen_bits: None,
+            memlock_used_bytes: None,
+            memlock_limit_bytes: None,
+            trace_id: None,
+            span_id: None,
+            attributes_json: r#"{"sample_id":"recovery"}"#.into(),
+        }])
+        .expect("insert recovery metric");
+    assert!(store.write_seq() > seq_before);
+
+    let resp_after = router
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/obs/v1/status/subsystems")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_after.status(), StatusCode::OK);
+    let snap_after: SubsystemsStatusResponse =
+        serde_json::from_slice(&resp_after.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    let plat_after = snap_after
+        .subsystems
+        .iter()
+        .find(|s| s.id == PlatformSubsystemId::Platform)
+        .expect("platform subsystem present");
+    assert_eq!(plat_after.state, SubsystemHealthState::Live);
+}

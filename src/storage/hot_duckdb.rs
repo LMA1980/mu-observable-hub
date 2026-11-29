@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -650,6 +650,24 @@ impl DedupFifoCache {
     }
 }
 
+const PROBLEM_CARDS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+
+struct CachedProblemCards {
+    cards: Vec<crate::analytics::causal::CausalProblemCard>,
+    cached_at: std::time::Instant,
+}
+
+#[derive(Default)]
+struct ProblemCardsCacheState {
+    exclusions_cache: Option<(
+        u64,
+        u64,
+        crate::analytics::exclusions::MonitoringExclusions,
+        u64,
+    )>,
+    entries: HashMap<(u64, bool, u64, u64), CachedProblemCards>,
+}
+
 /// Parameterized Hot DuckDB storage engine (`hot.duckdb`) hosting the 7-day OTEL telemetry
 /// tables (`otel_logs`, `otel_spans`, `otel_metrics`), the OpenSearch-style inverted token
 /// index (`log_inverted_index`) and tiered cold shard catalog (`log_shards_catalog`), granular
@@ -663,9 +681,12 @@ pub struct HotDuckDbStore {
     cache: Arc<Mutex<WriteBehindCache>>,
     dedup_cache: Arc<Mutex<DedupFifoCache>>,
     dirty_writes: Arc<AtomicU64>,
+    write_seq: Arc<AtomicU64>,
     last_flush_ms: Arc<AtomicU64>,
     flush_interval_ms: u64,
     event_tx: tokio::sync::broadcast::Sender<String>,
+    problem_cards_cache: Arc<Mutex<ProblemCardsCacheState>>,
+    problem_cards_flight_lock: Arc<Mutex<()>>,
 }
 
 impl HotDuckDbStore {
@@ -721,9 +742,12 @@ impl HotDuckDbStore {
             cache: Arc::new(Mutex::new(WriteBehindCache::default())),
             dedup_cache: Arc::new(Mutex::new(DedupFifoCache::default())),
             dirty_writes: Arc::new(AtomicU64::new(0)),
+            write_seq: Arc::new(AtomicU64::new(0)),
             last_flush_ms: Arc::new(AtomicU64::new(now_epoch_ms())),
             flush_interval_ms,
             event_tx,
+            problem_cards_cache: Arc::new(Mutex::new(ProblemCardsCacheState::default())),
+            problem_cards_flight_lock: Arc::new(Mutex::new(())),
         };
         store.init_schema()?;
         store.refresh_views()?;
@@ -740,6 +764,129 @@ impl HotDuckDbStore {
         self.conn
             .lock()
             .map_err(|_| MuObserveError::LockPoisoned("HotDuckDbStore connection mutex".into()))
+    }
+
+    /// Returns `true` when the underlying DuckDB connection mutex is unpoisoned.
+    #[must_use]
+    pub fn is_conn_healthy(&self) -> bool {
+        !self.conn.is_poisoned()
+    }
+
+    /// Returns the monotonic mutation/ingest sequence counter for write-invalidated read caches.
+    #[must_use]
+    pub fn write_seq(&self) -> u64 {
+        self.write_seq.load(Ordering::Acquire)
+    }
+
+    /// Increments the monotonic mutation/ingest sequence counter.
+    pub fn bump_write_seq(&self) {
+        self.write_seq.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn cached_or_compute_problem_cards<F>(
+        &self,
+        window_secs: u64,
+        include_error_tests: bool,
+        compute_fn: F,
+    ) -> Result<Vec<crate::analytics::causal::CausalProblemCard>, MuObserveError>
+    where
+        F: FnOnce(
+            &crate::analytics::exclusions::MonitoringExclusions,
+        )
+            -> Result<Vec<crate::analytics::causal::CausalProblemCard>, MuObserveError>,
+    {
+        let try_cache_hit = || -> Option<Vec<crate::analytics::causal::CausalProblemCard>> {
+            let seq = self.write_seq();
+            let env_fp =
+                crate::analytics::exclusions::MonitoringExclusions::from_env().fingerprint();
+            let cache = self.problem_cards_cache.lock().ok()?;
+            let (cached_seq, cached_env_fp, _, exclusions_fp) = cache.exclusions_cache.as_ref()?;
+            if *cached_seq != seq || *cached_env_fp != env_fp {
+                return None;
+            }
+            let key = (window_secs, include_error_tests, seq, *exclusions_fp);
+            let entry = cache.entries.get(&key)?;
+            if entry.cached_at.elapsed() < PROBLEM_CARDS_CACHE_TTL {
+                Some(entry.cards.clone())
+            } else {
+                None
+            }
+        };
+
+        if let Some(cards) = try_cache_hit() {
+            return Ok(cards);
+        }
+
+        let _flight = self
+            .problem_cards_flight_lock
+            .lock()
+            .map_err(|_| MuObserveError::LockPoisoned("ProblemCards flight mutex".into()))?;
+
+        if let Some(cards) = try_cache_hit() {
+            return Ok(cards);
+        }
+
+        let seq_before = self.write_seq();
+        let env_fp = crate::analytics::exclusions::MonitoringExclusions::from_env().fingerprint();
+        let cached_exclusions = {
+            let cache = self
+                .problem_cards_cache
+                .lock()
+                .map_err(|_| MuObserveError::LockPoisoned("ProblemCards cache mutex".into()))?;
+            cache.exclusions_cache.as_ref().and_then(
+                |(cached_seq, cached_env_fp, exclusions, exclusions_fp)| {
+                    if *cached_seq == seq_before && *cached_env_fp == env_fp {
+                        Some((exclusions.clone(), *exclusions_fp))
+                    } else {
+                        None
+                    }
+                },
+            )
+        };
+
+        let (exclusions, exclusions_fp) = match cached_exclusions {
+            Some(pair) => pair,
+            None => {
+                let resolved = crate::analytics::exclusions::MonitoringExclusions::resolve(self);
+                let fp = resolved.fingerprint();
+                if let Ok(mut cache) = self.problem_cards_cache.lock() {
+                    cache.exclusions_cache = Some((seq_before, env_fp, resolved.clone(), fp));
+                }
+                (resolved, fp)
+            }
+        };
+
+        {
+            let cache = self
+                .problem_cards_cache
+                .lock()
+                .map_err(|_| MuObserveError::LockPoisoned("ProblemCards cache mutex".into()))?;
+            let key = (window_secs, include_error_tests, seq_before, exclusions_fp);
+            if let Some(entry) = cache.entries.get(&key) {
+                if entry.cached_at.elapsed() < PROBLEM_CARDS_CACHE_TTL {
+                    return Ok(entry.cards.clone());
+                }
+            }
+        }
+
+        let cards = compute_fn(&exclusions)?;
+        let seq_after = self.write_seq();
+        if seq_after == seq_before {
+            if let Ok(mut cache) = self.problem_cards_cache.lock() {
+                cache.entries.retain(|k, v| {
+                    k.2 == seq_after && v.cached_at.elapsed() < PROBLEM_CARDS_CACHE_TTL
+                });
+                cache.entries.insert(
+                    (window_secs, include_error_tests, seq_before, exclusions_fp),
+                    CachedProblemCards {
+                        cards: cards.clone(),
+                        cached_at: std::time::Instant::now(),
+                    },
+                );
+            }
+        }
+
+        Ok(cards)
     }
 
     /// Returns the configured database path, if file-backed.
@@ -1082,6 +1229,7 @@ impl HotDuckDbStore {
     }
 
     fn record_write_and_maybe_flush(&self) {
+        self.bump_write_seq();
         self.dirty_writes.fetch_add(1, Ordering::Relaxed);
         let now_ms = now_epoch_ms();
         let last_ms = self.last_flush_ms.load(Ordering::Relaxed);
@@ -1818,6 +1966,9 @@ impl HotDuckDbStore {
 
         if removed_cold_file {
             register_unified_views(&conn, self.parquet_root.as_deref())?;
+        }
+        if evicted_total > 0 || removed_cold_file {
+            self.bump_write_seq();
         }
 
         Ok(evicted_total)

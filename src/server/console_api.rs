@@ -557,9 +557,18 @@ async fn handle_get_smartscape(
         None => DEFAULT_SMARTSCAPE_WINDOW_SECS,
     };
 
-    match compute_smartscape_topology(&store, window_secs, None) {
-        Ok(topo) => no_store_json(StatusCode::OK, &topo),
-        Err(e) => json_error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    let store_clone = store.clone();
+    match tokio::task::spawn_blocking(move || {
+        compute_smartscape_topology(&store_clone, window_secs, None)
+    })
+    .await
+    {
+        Ok(Ok(topo)) => no_store_json(StatusCode::OK, &topo),
+        Ok(Err(e)) => json_error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Err(e) => json_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Smartscape task failed: {e}"),
+        ),
     }
 }
 
@@ -568,7 +577,16 @@ async fn collect_causal_problem_cards(
     subsystems: &SubsystemStatusRegistry,
     window_secs: u64,
 ) -> Result<CausalMaintenanceFilterOutcome, MuObserveError> {
-    let mut all_problems = collect_merged_problem_cards(store, window_secs, true)?;
+    let store_clone = store.clone();
+    let mut all_problems = tokio::task::spawn_blocking(move || {
+        collect_merged_problem_cards(&store_clone, window_secs, true)
+    })
+    .await
+    .map_err(|e| {
+        MuObserveError::Io(std::io::Error::other(format!(
+            "Problem query task failed: {e}"
+        )))
+    })??;
 
     // Asynchronously synthesize AI diagnosis across all problems concurrently
     let synthesis_futures = all_problems.iter().map(|p| {
@@ -870,7 +888,20 @@ async fn handle_get_subsystems(
     };
     let upstreams = engine.get_upstream_dtos().await;
     let anonymous_redacted = !ctx.can_read_full_observability();
-    let snap = subsystems.snapshot(&upstreams, anonymous_redacted, None);
+    let subsystems_clone = Arc::clone(&subsystems);
+    let snap = match tokio::task::spawn_blocking(move || {
+        subsystems_clone.snapshot(&upstreams, anonymous_redacted, None)
+    })
+    .await
+    {
+        Ok(snap) => snap,
+        Err(e) => {
+            return json_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("Subsystem status task failed: {e}"),
+            );
+        }
+    };
     no_store_json(StatusCode::OK, &snap)
 }
 

@@ -175,7 +175,7 @@ pub struct MonitoringExclusionsStatus {
 }
 
 /// Resolved effective exclusion rules applied to active monitoring queries.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct MonitoringExclusions {
     pub excluded_repos: BTreeSet<String>,
     pub retired_services: BTreeSet<String>,
@@ -582,6 +582,15 @@ impl MonitoringExclusions {
     pub fn is_before_monitoring_floor(&self, ts_ns: i64) -> bool {
         self.monitoring_since_unix_nano
             .is_some_and(|since| ts_ns < since)
+    }
+
+    /// Computes a deterministic 64-bit fingerprint of the effective exclusion rules for cache keying.
+    #[must_use]
+    pub fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.hash(&mut hasher);
+        hasher.finish()
     }
 }
 
