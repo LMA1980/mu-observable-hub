@@ -506,12 +506,12 @@ pub(crate) fn map_v_logs_row(
 /// service group (after stripping an optional `svc:` prefix and `-`, `_`, ` ` separators).
 /// When `tok` begins with `svc:`, strips `svc:` to `bare_svc` (never emitting `"svc:..."`) and
 /// always includes `bare_svc`; otherwise preserves `tok` and deduplicates results.
-fn expand_service_query_aliases(tok: &str) -> Vec<String> {
+pub fn expand_service_query_aliases(tok: &str) -> Vec<String> {
     let lower = tok.to_ascii_lowercase();
     let (stripped, mut out) = if let Some(bare) = lower.strip_prefix("svc:") {
         (bare, vec![bare.to_owned()])
     } else {
-        (lower.as_str(), vec![tok.to_owned()])
+        (lower.as_str(), vec![lower.clone()])
     };
     let compact: String = stripped
         .chars()
@@ -519,10 +519,20 @@ fn expand_service_query_aliases(tok: &str) -> Vec<String> {
         .collect();
 
     let aliases: &[&str] = match compact.as_str() {
-        "muregist" | "muregistry" | "muregistdaemon" | "muregistrydaemon" => {
-            &["muregist", "mu-registry", "muregistry", "muregist-daemon"]
-        }
-        "muconsole" | "actionrunnerweb" => &["mu-console", "muconsole", "actionrunner-web"],
+        "muregist" | "muregistry" | "muregistdaemon" | "muregistrydaemon" => &[
+            "muregist",
+            "mu-registry",
+            "muregistry",
+            "muregist-daemon",
+            "mu-registry-daemon",
+        ],
+        "muconsole" | "actionrunnerweb" | "muciweb" => &[
+            "mu-console",
+            "muconsole",
+            "actionrunner-web",
+            "action-runner-web",
+            "mu-ci-web",
+        ],
         "muobserve" | "muobservable" | "muobservehub" | "muobservablehub" => &[
             "muobserve",
             "mu-observable",
@@ -532,15 +542,31 @@ fn expand_service_query_aliases(tok: &str) -> Vec<String> {
         "muobservecollector" | "muobservablecollector" => {
             &["muobserve-collector", "mu-observable-collector"]
         }
-        "mucondecontroller" | "mucdcontroller" => &["muconde-controller", "mu-cd-controller"],
-        "mucondeagent" | "mucdagent" => &["muconde-agent", "mu-cd-agent"],
-        "actionrunnercontroller" | "mucicontroller" => {
-            &["actionrunner-controller", "mu-ci-controller"]
+        "muobservablesentinel" | "muobservesentinel" | "musentinel" => {
+            &["mu-observable-sentinel", "musentinel", "muobserve-sentinel"]
         }
-        "actionrunnerrs" | "actionrunnerworker" | "muciworker" => {
-            &["actionrunner-rs", "actionrunner-worker", "mu-ci-worker"]
-        }
+        "mucondecontroller" | "mucdcontroller" => &[
+            "muconde-controller",
+            "mu-conde-controller",
+            "mu-cd-controller",
+        ],
+        "mucondeagent" | "mucdagent" => &["muconde-agent", "mu-conde-agent", "mu-cd-agent"],
+        "actionrunnercontroller" | "mucicontroller" => &[
+            "actionrunner-controller",
+            "action-runner-controller",
+            "mu-ci-controller",
+        ],
+        "actionrunnerrs" | "actionrunnerworker" | "muciworker" | "actionrunner" => &[
+            "actionrunner-rs",
+            "action-runner-rs",
+            "actionrunner-worker",
+            "action-runner-worker",
+            "mu-ci-worker",
+        ],
         "muisolation" | "muciisolation" => &["muisolation", "mu-isolation", "mu-ci-isolation"],
+        "muauth" => &["mu-auth", "muauth"],
+        "jeromanager" => &["jero-manager", "jeromanager"],
+        "jerorunner" => &["jero-runner", "jerorunner"],
         _ => &[],
     };
 
@@ -550,6 +576,40 @@ fn expand_service_query_aliases(tok: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Builds a parameterized case-insensitive SQL `IN (...)` predicate over `column_expr`
+/// expanding canonical platform service aliases, returning `"1 = 1"` when `service_filter` is absent.
+pub fn build_service_filter_clause(
+    column_expr: &str,
+    service_filter: Option<&str>,
+    next_param_idx: &mut usize,
+    bound_strings: &mut Vec<String>,
+) -> String {
+    let Some(svc) = service_filter.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "1 = 1".to_string();
+    };
+    let mut aliases = Vec::new();
+    for raw in expand_service_query_aliases(svc) {
+        let lower = raw.to_ascii_lowercase();
+        if !lower.is_empty() && !aliases.contains(&lower) {
+            aliases.push(lower);
+        }
+    }
+    if aliases.is_empty() {
+        return "1 = 1".to_string();
+    }
+    let mut placeholders = Vec::with_capacity(aliases.len());
+    for alias in aliases {
+        let idx = *next_param_idx;
+        *next_param_idx += 1;
+        bound_strings.push(alias);
+        placeholders.push(format!("?{idx}"));
+    }
+    format!(
+        "LOWER(COALESCE({column_expr}, '')) IN ({})",
+        placeholders.join(", ")
+    )
 }
 
 /// Returns the available unprivileged disk space in bytes on the filesystem containing `path`
@@ -1594,7 +1654,14 @@ impl HotDuckDbStore {
         let bounded_limit = limit.clamp(1, 1000);
         let conn = self.lock_conn()?;
 
-        let mut next_param_idx = 9usize;
+        let mut next_param_idx = 8usize;
+        let mut svc_params = Vec::new();
+        let svc_clause = build_service_filter_clause(
+            "v_logs.service_name",
+            service_filter,
+            &mut next_param_idx,
+            &mut svc_params,
+        );
         let mut token_params = Vec::new();
         let Some(token_clause) =
             build_log_token_search_clause(token_query, 2, &mut next_param_idx, &mut token_params)
@@ -1612,23 +1679,25 @@ impl HotDuckDbStore {
             (?1 IS NULL OR trace_id = ?1)
               AND (?2 IS NULL OR job_id = ?2)
               AND (?3 IS NULL OR (severity_number >= ?3 AND severity_number <= ?4) OR UPPER(severity_text) = ?5 OR (?5 = 'ERROR' AND UPPER(severity_text) = 'FATAL') OR (?5 = 'WARN' AND UPPER(severity_text) = 'WARNING') OR (?5 = 'DEBUG' AND UPPER(severity_text) = 'TRACE'))
-              AND (?6 IS NULL OR LOWER(service_name) = LOWER(?6))
-              AND (?7 IS NULL OR timestamp_unix_nano >= ?7)
-              AND (?8 IS NULL OR timestamp_unix_nano <= ?8)
+              AND {svc_clause}
+              AND (?6 IS NULL OR timestamp_unix_nano >= ?6)
+              AND (?7 IS NULL OR timestamp_unix_nano <= ?7)
               AND {token_clause}
             "#
         );
 
         let mut count_params: Vec<&dyn duckdb::types::ToSql> =
-            Vec::with_capacity(8 + token_params.len());
+            Vec::with_capacity(7 + svc_params.len() + token_params.len());
         count_params.push(&trace_id_filter);
         count_params.push(&job_id);
         count_params.push(&min_sev);
         count_params.push(&max_sev);
         count_params.push(&sev_text);
-        count_params.push(&service_filter);
         count_params.push(&from_ns);
         count_params.push(&to_ns);
+        for s in &svc_params {
+            count_params.push(s);
+        }
         for s in &token_params {
             count_params.push(s);
         }

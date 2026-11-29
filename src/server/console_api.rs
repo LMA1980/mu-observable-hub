@@ -1312,10 +1312,9 @@ fn parse_severity_filter(raw: Option<&str>) -> Result<(String, Option<SevRange>)
 const LOG_FACET_BASE_WHERE: &str = r#"
     (?1 IS NULL OR timestamp_unix_nano >= ?1)
     AND (?2 IS NULL OR timestamp_unix_nano <= ?2)
-    AND (?3 IS NULL OR LOWER(service_name) = LOWER(?3))
-    AND (?4 IS NULL OR job_id = ?4)
-    AND (?5 IS NULL OR trace_id = ?5)
-    AND (?6 IS NULL OR (severity_number >= ?6 AND severity_number <= ?7) OR UPPER(severity_text) = ?8 OR (?8 = 'ERROR' AND UPPER(severity_text) = 'FATAL') OR (?8 = 'WARN' AND UPPER(severity_text) = 'WARNING') OR (?8 = 'DEBUG' AND UPPER(severity_text) = 'TRACE'))
+    AND (?3 IS NULL OR job_id = ?3)
+    AND (?4 IS NULL OR trace_id = ?4)
+    AND (?5 IS NULL OR (severity_number >= ?5 AND severity_number <= ?6) OR UPPER(severity_text) = ?7 OR (?7 = 'ERROR' AND UPPER(severity_text) = 'FATAL') OR (?7 = 'WARN' AND UPPER(severity_text) = 'WARNING') OR (?7 = 'DEBUG' AND UPPER(severity_text) = 'TRACE'))
 "#;
 
 struct FacetSqlFilter<'a> {
@@ -1331,23 +1330,34 @@ struct FacetSqlFilter<'a> {
 }
 
 impl<'a> FacetSqlFilter<'a> {
-    fn where_clause_and_token_params(&self, param_start: usize) -> Option<(String, Vec<String>)> {
+    fn where_clause_and_extra_params(&self, param_start: usize) -> Option<(String, Vec<String>)> {
         let mut next_idx = param_start;
-        let mut token_params = Vec::new();
+        let mut extra_params = Vec::new();
+        let svc_clause = crate::storage::build_service_filter_clause(
+            "service_name",
+            self.service.as_deref(),
+            &mut next_idx,
+            &mut extra_params,
+        );
         match self.token_query {
             Some(tq) => {
                 let clause =
-                    build_log_token_search_clause(tq, 4, &mut next_idx, &mut token_params)?;
-                Some((format!("{LOG_FACET_BASE_WHERE} AND {clause}"), token_params))
+                    build_log_token_search_clause(tq, 3, &mut next_idx, &mut extra_params)?;
+                Some((
+                    format!("{LOG_FACET_BASE_WHERE} AND {svc_clause} AND {clause}"),
+                    extra_params,
+                ))
             }
-            None => Some((LOG_FACET_BASE_WHERE.to_string(), token_params)),
+            None => Some((
+                format!("{LOG_FACET_BASE_WHERE} AND {svc_clause}"),
+                extra_params,
+            )),
         }
     }
 
     fn push_base_params<'b>(&'b self, out: &mut Vec<&'b dyn duckdb::types::ToSql>) {
         out.push(&self.from_ns);
         out.push(&self.to_ns);
-        out.push(self.service);
         out.push(self.job_id);
         out.push(self.trace_id);
         out.push(&self.min_sev);
@@ -1363,7 +1373,7 @@ fn query_log_facets_data(
     step_ns: i64,
     redactor: &PrivacyRedactor,
 ) -> LogFacetsResponse {
-    let Some((base_where, base_token_params)) = filter.where_clause_and_token_params(9) else {
+    let Some((base_where, base_extra_params)) = filter.where_clause_and_extra_params(8) else {
         return LogFacetsResponse {
             total_count: 0,
             services: Vec::new(),
@@ -1372,9 +1382,9 @@ fn query_log_facets_data(
         };
     };
     let mut base_params: Vec<&dyn duckdb::types::ToSql> =
-        Vec::with_capacity(8 + base_token_params.len());
+        Vec::with_capacity(7 + base_extra_params.len());
     filter.push_base_params(&mut base_params);
-    for s in &base_token_params {
+    for s in &base_extra_params {
         base_params.push(s);
     }
 
@@ -1429,7 +1439,7 @@ fn query_log_facets_data(
 
     // Query 4: histogram
     let step_ms_i64 = step_ms as i64;
-    let Some((hist_where, hist_token_params)) = filter.where_clause_and_token_params(11) else {
+    let Some((hist_where, hist_extra_params)) = filter.where_clause_and_extra_params(10) else {
         return LogFacetsResponse {
             total_count: 0,
             services: Vec::new(),
@@ -1440,7 +1450,7 @@ fn query_log_facets_data(
     let hist_sql = format!(
         r#"
         SELECT
-            (timestamp_unix_nano / ?9) * ?10 AS bucket_ts,
+            (timestamp_unix_nano / ?8) * ?9 AS bucket_ts,
             COUNT(*) AS total_cnt,
             SUM(CASE WHEN severity_number >= 17 OR UPPER(severity_text) IN ('ERROR', 'FATAL', 'CRITICAL') THEN 1 ELSE 0 END) AS err_cnt,
             SUM(CASE WHEN (severity_number >= 13 AND severity_number < 17) OR UPPER(severity_text) IN ('WARN', 'WARNING') THEN 1 ELSE 0 END) AS warn_cnt,
@@ -1453,11 +1463,11 @@ fn query_log_facets_data(
         "#
     );
     let mut hist_params: Vec<&dyn duckdb::types::ToSql> =
-        Vec::with_capacity(10 + hist_token_params.len());
+        Vec::with_capacity(9 + hist_extra_params.len());
     filter.push_base_params(&mut hist_params);
     hist_params.push(&step_ns);
     hist_params.push(&step_ms_i64);
-    for s in &hist_token_params {
+    for s in &hist_extra_params {
         hist_params.push(s);
     }
 
@@ -1674,8 +1684,9 @@ async fn handle_get_traces(
         limit,
     };
 
-    match list_trace_summaries(&store, &query) {
-        Ok(resp) => no_store_json(StatusCode::OK, &resp),
+    match tokio::task::spawn_blocking(move || list_trace_summaries(&store, &query)).await {
+        Ok(Ok(resp)) => no_store_json(StatusCode::OK, &resp),
+        Ok(Err(e)) => json_error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         Err(e) => json_error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }
@@ -1713,7 +1724,6 @@ async fn handle_get_logs(
         Ok(ctx) => ctx,
         Err(resp) => return *resp,
     };
-    let redactor = PrivacyRedactor::for_unredacted_read(ctx.has_unredacted_read());
     let Query(params) = match q_res {
         Ok(q) => q,
         Err(e) => return json_error_response(StatusCode::BAD_REQUEST, &e.to_string()),
@@ -1772,21 +1782,37 @@ async fn handle_get_logs(
     let from_ns = params.from.map(|f| f.max(0).saturating_mul(1_000_000));
     let to_ns = params.to.map(|t| t.max(0).saturating_mul(1_000_000));
 
-    match query_sanitized_logs_paginated_with_redactor(
-        &store,
-        &sev_norm,
-        min_sev_range,
-        params.service.as_deref(),
-        params.trace_id.as_deref(),
-        params.job_id.as_deref(),
-        token_query,
-        from_ns,
-        to_ns,
-        before_cursor,
-        limit,
-        &redactor,
-    ) {
-        Ok(resp) => no_store_json(StatusCode::OK, &resp),
+    let unredacted_read = ctx.has_unredacted_read();
+    let sev_range_owned = min_sev_range.map(|(min_n, max_n, txt)| (min_n, max_n, txt.to_string()));
+    let service_owned = params.service;
+    let trace_id_owned = params.trace_id;
+    let job_id_owned = params.job_id;
+    let token_query_owned = params.token.or(params.q);
+
+    match tokio::task::spawn_blocking(move || {
+        let redactor = PrivacyRedactor::for_unredacted_read(unredacted_read);
+        let sev_ref = sev_range_owned
+            .as_ref()
+            .map(|(min_n, max_n, txt)| (*min_n, *max_n, txt.as_str()));
+        query_sanitized_logs_paginated_with_redactor(
+            &store,
+            &sev_norm,
+            sev_ref,
+            service_owned.as_deref(),
+            trace_id_owned.as_deref(),
+            job_id_owned.as_deref(),
+            token_query_owned.as_deref(),
+            from_ns,
+            to_ns,
+            before_cursor,
+            limit,
+            &redactor,
+        )
+    })
+    .await
+    {
+        Ok(Ok(resp)) => no_store_json(StatusCode::OK, &resp),
+        Ok(Err(e)) => json_error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         Err(e) => json_error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }
@@ -2086,34 +2112,43 @@ fn query_v_logs_rows(
         None => (None, None, None),
     };
 
-    let base_where = r#"
+    let mut next_param_idx = 8usize;
+    let mut svc_params = Vec::new();
+    let svc_clause = crate::storage::build_service_filter_clause(
+        "service_name",
+        service_filter,
+        &mut next_param_idx,
+        &mut svc_params,
+    );
+
+    let base_where = format!(
+        r#"
         (?1 IS NULL OR trace_id = ?1)
           AND (?2 IS NULL OR job_id = ?2)
           AND (?3 IS NULL OR (severity_number >= ?3 AND severity_number <= ?4) OR UPPER(severity_text) = ?5 OR (?5 = 'ERROR' AND UPPER(severity_text) = 'FATAL') OR (?5 = 'WARN' AND UPPER(severity_text) = 'WARNING') OR (?5 = 'DEBUG' AND UPPER(severity_text) = 'TRACE'))
-          AND (?6 IS NULL OR LOWER(service_name) = LOWER(?6))
-          AND (?7 IS NULL OR timestamp_unix_nano >= ?7)
-          AND (?8 IS NULL OR timestamp_unix_nano <= ?8)
-    "#;
+          AND {svc_clause}
+          AND (?6 IS NULL OR timestamp_unix_nano >= ?6)
+          AND (?7 IS NULL OR timestamp_unix_nano <= ?7)
+    "#
+    );
+
+    let mut count_params: Vec<&dyn duckdb::types::ToSql> = Vec::with_capacity(7 + svc_params.len());
+    count_params.push(&trace_id_filter);
+    count_params.push(&job_id_filter);
+    count_params.push(&min_sev);
+    count_params.push(&max_sev);
+    count_params.push(&sev_text);
+    count_params.push(&from_ns);
+    count_params.push(&to_ns);
+    for s in &svc_params {
+        count_params.push(s);
+    }
 
     let count_sql = format!("SELECT COUNT(*) FROM v_logs WHERE {base_where}");
     let total_matched: u64 = conn
-        .query_row(
-            &count_sql,
-            params![
-                trace_id_filter,
-                job_id_filter,
-                min_sev,
-                max_sev,
-                sev_text,
-                service_filter,
-                from_ns,
-                to_ns,
-            ],
-            |r| r.get::<_, i64>(0),
-        )
+        .query_row(&count_sql, &count_params[..], |r| r.get::<_, i64>(0))
         .map(|c| c.max(0) as u64)?;
 
-    let mut next_param_idx = 9usize;
     let (cursor_clause, cursor_vals) = append_log_cursor_clause(before, &mut next_param_idx);
     let lim_idx = next_param_idx;
     let lim = (bounded_limit + 1) as i64;
@@ -2132,15 +2167,8 @@ fn query_v_logs_rows(
         "#
     );
 
-    let mut param_refs: Vec<&dyn duckdb::types::ToSql> = Vec::with_capacity(12);
-    param_refs.push(&trace_id_filter);
-    param_refs.push(&job_id_filter);
-    param_refs.push(&min_sev);
-    param_refs.push(&max_sev);
-    param_refs.push(&sev_text);
-    param_refs.push(&service_filter);
-    param_refs.push(&from_ns);
-    param_refs.push(&to_ns);
+    let mut param_refs: Vec<&dyn duckdb::types::ToSql> = Vec::with_capacity(count_params.len() + 4);
+    param_refs.extend_from_slice(&count_params);
     push_cursor_params(&cursor_vals, &mut param_refs);
     param_refs.push(&lim);
 
@@ -3217,5 +3245,176 @@ mod tests {
                 assert!(r_fp.histogram.is_empty());
             }
         });
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn test_logs_service_alias_group_500_line_pagination_and_facets_parity() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let store = HotDuckDbStore::open_in_memory().expect("open store");
+        let base_ts = 1_700_000_400_000_000_000i64;
+        {
+            let conn = store.lock_conn().expect("lock conn");
+            for i in 0..600i64 {
+                let svc = if i % 2 == 0 {
+                    "mu-registry"
+                } else {
+                    "muregist"
+                };
+                let (sev_no, sev_txt, body) = if i < 150 {
+                    (17, "ERROR", format!("registry bundle failure #{i}"))
+                } else {
+                    (9, "INFO", format!("registry bundle upload #{i}"))
+                };
+                conn.execute(
+                    r#"
+                    INSERT INTO otel_logs (
+                        timestamp_unix_nano, trace_id, span_id, severity_number, severity_text,
+                        service_name, node_id, body, attributes_json, job_id, stage_id,
+                        line_no, stream, dedup_hash
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'node-a', ?7, '{}', NULL, NULL, 1, 1, ?8)
+                    "#,
+                    duckdb::params![
+                        base_ts + i * 1_000,
+                        format!("tr-reg-{i}"),
+                        format!("sp-reg-{i}"),
+                        sev_no,
+                        sev_txt,
+                        svc,
+                        body,
+                        (i + 1) as u64,
+                    ],
+                )
+                .expect("insert registry log");
+            }
+            for i in 0..250i64 {
+                let (svc, body) = if i % 3 == 0 {
+                    ("mu-ci-controller", format!("controller queue #{i}"))
+                } else if i % 3 == 1 {
+                    ("action-runner-controller", format!("controller queue #{i}"))
+                } else {
+                    ("mu-ci-worker", format!("worker noise #{i}"))
+                };
+                conn.execute(
+                    r#"
+                    INSERT INTO otel_logs (
+                        timestamp_unix_nano, trace_id, span_id, severity_number, severity_text,
+                        service_name, node_id, body, attributes_json, job_id, stage_id,
+                        line_no, stream, dedup_hash
+                    ) VALUES (?1, ?2, ?3, 9, 'INFO', ?4, 'worker-riscv64', ?5, '{}', NULL, NULL, 1, 1, ?6)
+                    "#,
+                    duckdb::params![
+                        base_ts + (1_000 + i) * 1_000,
+                        format!("tr-other-{i}"),
+                        format!("sp-other-{i}"),
+                        svc,
+                        body,
+                        (1_000 + i) as u64,
+                    ],
+                )
+                .expect("insert noisy worker log");
+            }
+        }
+
+        let app = build_console_api_router(store);
+
+        // Page 1: GET /api/v1/logs?service=mu-registry&limit=500 returns 500 across mu-registry + muregist
+        let p1_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/logs?service=mu-registry&limit=500")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(p1_resp.status(), StatusCode::OK);
+        let p1: LogsQueryResponse =
+            serde_json::from_slice(&p1_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(p1.total_matched, Some(600));
+        assert_eq!(p1.logs.len(), 500);
+        assert!(p1.has_more);
+        let cursor = p1.next_cursor.expect("page 1 next_cursor");
+
+        // Page 2: remaining 100 rows
+        let p2_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "/api/v1/logs?service=mu-registry&limit=500&before={cursor}"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(p2_resp.status(), StatusCode::OK);
+        let p2: LogsQueryResponse =
+            serde_json::from_slice(&p2_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(p2.total_matched, Some(600));
+        assert_eq!(p2.logs.len(), 100);
+        assert!(!p2.has_more);
+
+        // Combined alias + token + severity query and actionrunner-controller alias group
+        let err_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/logs?service=mu-registry&severity=error&q=failure&limit=500")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(err_resp.status(), StatusCode::OK);
+        let err_parsed: LogsQueryResponse =
+            serde_json::from_slice(&err_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(err_parsed.total_matched, Some(150));
+        assert_eq!(err_parsed.logs.len(), 150);
+
+        let ctrl_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/logs?service=actionrunner-controller&q=queue&limit=500")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ctrl_resp.status(), StatusCode::OK);
+        let ctrl_parsed: LogsQueryResponse =
+            serde_json::from_slice(&ctrl_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(ctrl_parsed.total_matched, Some(167));
+
+        let facets_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/logs/facets?service=mu-registry")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(facets_resp.status(), StatusCode::OK);
+        let facets: LogFacetsResponse =
+            serde_json::from_slice(&facets_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(facets.total_count, 600);
     }
 }
