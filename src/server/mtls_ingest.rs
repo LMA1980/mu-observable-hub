@@ -734,7 +734,17 @@ impl MtlsIngestServer {
                 };
 
                 while let Ok((hdr, payload)) = read_frame(&mut tls_stream).await {
-                    match dispatch_frame(&store, &config, &attribution, &hdr, &payload) {
+                    let store_clone = store.clone();
+                    let config_clone = config.clone();
+                    let attr_clone = attribution.clone();
+                    let seq = hdr.sequence;
+                    let dispatch_res = tokio::task::spawn_blocking(move || {
+                        dispatch_frame(&store_clone, &config_clone, &attr_clone, &hdr, &payload)
+                    })
+                    .await
+                    .map_err(|e| MuObserveError::Io(std::io::Error::other(e.to_string())))
+                    .and_then(|r| r);
+                    match dispatch_res {
                         Ok((resp_hdr, resp_payload)) => {
                             if let Err(e) =
                                 write_frame(&mut tls_stream, &resp_hdr, &resp_payload).await
@@ -746,7 +756,7 @@ impl MtlsIngestServer {
                         Err(e) => {
                             tracing::warn!(peer = %peer_addr, error = %e, "mTLS frame dispatch error");
                             if let Ok((err_hdr, err_payload)) =
-                                encode_wal_ack_frame(hdr.sequence, 0, false, Some(e.to_string()))
+                                encode_wal_ack_frame(seq, 0, false, Some(e.to_string()))
                             {
                                 let _ = write_frame(&mut tls_stream, &err_hdr, &err_payload).await;
                             }
@@ -1417,5 +1427,253 @@ mod tests {
             assert_eq!(got_svc, *svc);
             assert_eq!(got_node, "worker-aarch64");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[cfg_attr(miri, ignore)]
+    async fn test_single_worker_reentrant_auth_introspection_and_mtls_rpc_no_deadlock() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener as StdTcpListener;
+
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use mu_observable_ipc::{decode_control_envelope, encode_control_envelope};
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+        use rustls::pki_types::ServerName;
+        use rustls::server::WebPkiClientVerifier;
+        use rustls::{ClientConfig, RootCertStore, ServerConfig, StreamOwned};
+        use tower::ServiceExt;
+
+        use crate::ingress::IngressEngine;
+        use crate::server::auth::{
+            IntrospectionClientConfig, MuAuthFolioVerifier, ObsAuthVerifier,
+        };
+        use crate::server::console_api::build_console_api_router_with_auth;
+
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        }
+
+        // Synthetic CA + server cert (localhost / 127.0.0.1) + client cert (node-a.cluster.internal).
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_issuer = Issuer::from_params(&ca_params, &ca_key);
+
+        let srv_params =
+            CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()]).unwrap();
+        let srv_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
+
+        let cli_params =
+            CertificateParams::new(vec!["node-a.cluster.internal".to_string()]).unwrap();
+        let cli_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cli_cert = cli_params.signed_by(&cli_key, &ca_issuer).unwrap();
+
+        let ca_pem = ca_cert.pem();
+        let srv_pem = srv_cert.pem();
+        let srv_key_pem = srv_key.serialize_pem();
+        let cli_pem = cli_cert.pem();
+        let cli_key_pem = cli_key.serialize_pem();
+
+        // Start MtlsIngestServer on the SAME single-worker Tokio runtime as the HTTP router.
+        let store = HotDuckDbStore::open_in_memory().expect("open store");
+        let ingest_tls = Arc::new(
+            build_mtls_server_config(&ca_pem, &srv_pem, &srv_key_pem)
+                .expect("build ingest mTLS config"),
+        );
+        let ingest_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ingest");
+        let ingest_port = ingest_listener.local_addr().expect("ingest addr").port();
+        let ingest_server = MtlsIngestServer::new(
+            store.clone(),
+            IngestServerConfig {
+                san_policy: SanEnforcementPolicy::OverrideWithCertSan,
+                redact_on_ingest: true,
+                allowed_dns_suffix: Some("cluster.internal".into()),
+            },
+            ingest_tls,
+        );
+        let ingest_handle = tokio::spawn(async move {
+            let _ = ingest_server.serve(ingest_listener).await;
+        });
+
+        // Build mock mTLS introspection server whose session handler makes a re-entrant mTLS
+        // `QueryJobsHistoryReq` RPC to `MtlsIngestServer` before returning HTTP 200 JSON.
+        let mut root_store = RootCertStore::empty();
+        root_store
+            .add(CertificateDer::from(ca_cert.der().to_vec()))
+            .unwrap();
+        let client_verifier = WebPkiClientVerifier::builder(Arc::new(root_store.clone()))
+            .build()
+            .unwrap();
+        let mock_srv_cfg = Arc::new(
+            ServerConfig::builder()
+                .with_client_cert_verifier(client_verifier)
+                .with_single_cert(
+                    vec![CertificateDer::from(srv_cert.der().to_vec())],
+                    PrivateKeyDer::from_pem_slice(srv_key_pem.as_bytes()).unwrap(),
+                )
+                .unwrap(),
+        );
+        let rpc_client_cfg = Arc::new(
+            ClientConfig::builder()
+                .with_root_certificates(root_store)
+                .with_client_auth_cert(
+                    vec![CertificateDer::from(cli_cert.der().to_vec())],
+                    PrivateKeyDer::from_pem_slice(cli_key_pem.as_bytes()).unwrap(),
+                )
+                .unwrap(),
+        );
+
+        let auth_listener = StdTcpListener::bind("127.0.0.1:0").expect("bind auth mock");
+        let auth_port = auth_listener.local_addr().expect("auth addr").port();
+        let rpc_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rpc_done_srv = Arc::clone(&rpc_done);
+        let stop_srv = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv_flag = Arc::clone(&stop_srv);
+        auth_listener
+            .set_nonblocking(true)
+            .expect("nonblocking auth listener");
+        std::thread::spawn(move || {
+            while !stop_srv_flag.load(std::sync::atomic::Ordering::Acquire) {
+                let Ok((stream, _)) = auth_listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    continue;
+                };
+                let mock_srv_cfg = Arc::clone(&mock_srv_cfg);
+                let rpc_client_cfg = Arc::clone(&rpc_client_cfg);
+                let rpc_done_srv = Arc::clone(&rpc_done_srv);
+                let stop_conn = Arc::clone(&stop_srv_flag);
+                std::thread::spawn(move || {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                    let Ok(conn) = rustls::ServerConnection::new(mock_srv_cfg) else {
+                        return;
+                    };
+                    let mut tls = StreamOwned::new(conn, stream);
+                    let mut req_buf = [0u8; 2048];
+                    let Ok(n) = tls.read(&mut req_buf) else {
+                        return;
+                    };
+                    let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                    if req_str.contains("/internal/auth/v1/events") {
+                        let _ = tls.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+                        );
+                        let _ = tls.flush();
+                        while !stop_conn.load(std::sync::atomic::Ordering::Acquire) {
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                        }
+                        return;
+                    }
+                    if !req_str.contains("/internal/auth/v1/sessions/alice") {
+                        return;
+                    }
+
+                    // Re-entrant mTLS Fory RPC back to MtlsIngestServer on `127.0.0.1:{ingest_port}`.
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    let rpc_ok = rt.block_on(async move {
+                        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", ingest_port))
+                            .await
+                            .ok()?;
+                        let connector = tokio_rustls::TlsConnector::from(rpc_client_cfg);
+                        let mut rpc_tls = connector
+                            .connect(ServerName::try_from("localhost".to_string()).ok()?, tcp)
+                            .await
+                            .ok()?;
+                        let req_env =
+                            ControlRpcEnvelope::QueryJobsHistoryReq(QueryJobsHistoryRequest {
+                                request_id: "req-reentrant-1".into(),
+                                repo_key: None,
+                                branch_key: None,
+                                job_id: None,
+                                limit: 5,
+                            });
+                        let payload = encode_control_envelope(&req_env).ok()?;
+                        let hdr = IpcHeader::new(MSG_TYPE_FORY_CONTROL, payload.len() as u32, 0, 1);
+                        write_frame(&mut rpc_tls, &hdr, &payload).await.ok()?;
+                        let (_rhdr, rbytes) = read_frame(&mut rpc_tls).await.ok()?;
+                        let renv = decode_control_envelope(&rbytes).ok()?;
+                        matches!(renv, ControlRpcEnvelope::QueryJobsHistoryResp(_)).then_some(())
+                    });
+                    if rpc_ok.is_none() {
+                        let _ = tls.write_all(
+                            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        let _ = tls.flush();
+                        return;
+                    }
+                    rpc_done_srv.store(true, std::sync::atomic::Ordering::Release);
+
+                    let body = serde_json::json!({
+                        "principal": "alice",
+                        "active_roles": ["operator"],
+                        "active_policies": ["system:status.read", "obs:logs.read"],
+                        "issued_at_ms": 1_700_000_000_000_u64,
+                        "expires_at_ms": null,
+                        "revoked": false
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = tls.write_all(resp.as_bytes());
+                    let _ = tls.flush();
+                });
+            }
+        });
+
+        let verifier: Arc<dyn ObsAuthVerifier> =
+            Arc::new(MuAuthFolioVerifier::with_mtls_introspection(
+                Some("edge-secret-reentrant"),
+                &["folio:system:status"],
+                IntrospectionClientConfig {
+                    introspection_url: format!("https://127.0.0.1:{auth_port}"),
+                    events_url: None,
+                    ca_cert_pem: Some(ca_pem),
+                    client_cert_pem: Some(cli_pem),
+                    client_key_pem: Some(cli_key_pem),
+                    cache_ttl_ms: 15_000,
+                },
+            ));
+        let ingress = IngressEngine::new(store.clone(), "node-a".into());
+        let router = build_console_api_router_with_auth(store, ingress, verifier);
+
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/obs/v1/logs?limit=10")
+                    .header("X-Proxy-Secret", "edge-secret-reentrant")
+                    .header("X-Forwarded-User", "alice")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("router response");
+        let status = resp.status();
+        if status != StatusCode::OK {
+            let body = http_body_util::BodyExt::collect(resp.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            stop_srv.store(true, std::sync::atomic::Ordering::Release);
+            panic!(
+                "expected 200 OK, got {status}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        assert!(
+            rpc_done.load(std::sync::atomic::Ordering::Acquire),
+            "re-entrant QueryJobsHistoryReq RPC did not run"
+        );
+        stop_srv.store(true, std::sync::atomic::Ordering::Release);
+        ingest_handle.abort();
     }
 }

@@ -26,7 +26,7 @@ use serde_json::json;
 
 /// Default TTL (15 seconds) for cached `mu-ci-controller` session introspection entries.
 pub const DEFAULT_INTROSPECTION_CACHE_TTL_MS: u64 = 15_000;
-const INTROSPECTION_IO_TIMEOUT: Duration = Duration::from_secs(2);
+const INTROSPECTION_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const SSE_READ_POLL_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_INTROSPECTION_RESPONSE_BYTES: usize = 262_144;
 
@@ -319,7 +319,12 @@ impl IntrospectionRuntime {
             })?;
             let fetched = match fetch_session_blocking(endpoint, tls_cfg, login.trim()) {
                 Ok(sess) => sess,
-                Err(_) => {
+                Err(err) => {
+                    tracing::warn!(
+                        login = %login.trim(),
+                        error = %err,
+                        "Session introspection failed closed"
+                    );
                     self.invalidate(&login_lower);
                     return Err(AuthRejection {
                         message: "Unauthorized: session introspection failed closed",
