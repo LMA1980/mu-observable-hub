@@ -206,18 +206,74 @@ pub fn list_trace_summaries(
         attributes_json: String,
     }
 
-    let mut stmt = conn.prepare(
-        r#"
-        SELECT
-            trace_id, parent_span_id, service_name, node_id, span_name,
-            start_time_unix_nano, end_time_unix_nano, duration_ns, status_code, attributes_json
-        FROM v_traces
-        ORDER BY start_time_unix_nano DESC
-        LIMIT 2000
-        "#,
-    )?;
+    let svc_aliases: Vec<String> = query
+        .service
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|svc| {
+            let mut aliases = Vec::new();
+            for raw in crate::storage::expand_service_query_aliases(svc) {
+                let lower = raw.to_ascii_lowercase();
+                if !lower.is_empty() && !aliases.contains(&lower) {
+                    aliases.push(lower);
+                }
+            }
+            aliases
+        })
+        .unwrap_or_default();
 
-    let rows = stmt.query_map([], |r| {
+    let (sql, param_strings): (String, Vec<String>) = if svc_aliases.is_empty() {
+        (
+            r#"
+            SELECT
+                trace_id, parent_span_id, service_name, node_id, span_name,
+                start_time_unix_nano, end_time_unix_nano, duration_ns, status_code, attributes_json
+            FROM v_traces
+            ORDER BY start_time_unix_nano DESC
+            LIMIT 2000
+            "#
+            .to_string(),
+            Vec::new(),
+        )
+    } else {
+        let mut next_idx = 1usize;
+        let mut bound = Vec::new();
+        let svc_clause = crate::storage::build_service_filter_clause(
+            "service_name",
+            query.service.as_deref(),
+            &mut next_idx,
+            &mut bound,
+        );
+        (
+            format!(
+                r#"
+                SELECT
+                    trace_id, parent_span_id, service_name, node_id, span_name,
+                    start_time_unix_nano, end_time_unix_nano, duration_ns, status_code, attributes_json
+                FROM v_traces
+                WHERE trace_id IN (
+                    SELECT trace_id
+                    FROM v_traces
+                    WHERE {svc_clause}
+                    GROUP BY trace_id
+                    ORDER BY MAX(start_time_unix_nano) DESC
+                    LIMIT 500
+                )
+                ORDER BY start_time_unix_nano DESC
+                LIMIT 5000
+                "#
+            ),
+            bound,
+        )
+    };
+
+    let mut stmt = conn.prepare(&sql)?;
+    let param_refs: Vec<&dyn duckdb::types::ToSql> = param_strings
+        .iter()
+        .map(|s| s as &dyn duckdb::types::ToSql)
+        .collect();
+    let rows = stmt.query_map(&param_refs[..], |r| {
         let dur_i64: i64 = r.get(7)?;
         Ok(RawSpan {
             trace_id: r.get(0)?,
@@ -270,14 +326,17 @@ pub fn list_trace_summaries(
         let (job_id, artifact_digest) =
             extract_job_and_digest(spans.iter().map(|s| s.attributes_json.as_str()));
 
-        if let Some(svc_filter) = &query.service {
-            if !clean_service.eq_ignore_ascii_case(svc_filter)
-                && !spans.iter().any(|s| {
-                    redactor
-                        .redact_str(&s.service_name)
-                        .eq_ignore_ascii_case(svc_filter)
-                })
-            {
+        if !svc_aliases.is_empty() {
+            let matches_root = svc_aliases
+                .iter()
+                .any(|alias| clean_service.eq_ignore_ascii_case(alias));
+            let matches_span = spans.iter().any(|s| {
+                let clean_span_svc = redactor.redact_str(&s.service_name);
+                svc_aliases
+                    .iter()
+                    .any(|alias| clean_span_svc.eq_ignore_ascii_case(alias))
+            });
+            if !matches_root && !matches_span {
                 continue;
             }
         }
@@ -1022,5 +1081,81 @@ mod tests {
             child.attributes["fixture_job_id"],
             Value::String("j1".into())
         );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_list_trace_summaries_filters_service_aliases_beyond_2000_worker_spans() {
+        let store = HotDuckDbStore::open_in_memory().expect("open in memory");
+        let base_ts = 1_700_000_000_000_000_000i64;
+        let mut batch = Vec::with_capacity(2_102);
+
+        // Two older registry traces under historical & canonical service aliases
+        batch.push(OtelSpanEntry {
+            trace_id: "trace-reg-1".into(),
+            span_id: "sp-reg-1".into(),
+            parent_span_id: None,
+            service_name: "muregist".into(),
+            node_id: "node-a".into(),
+            span_name: "bundle.upload".into(),
+            span_kind: "SERVER".into(),
+            start_time_unix_nano: base_ts,
+            end_time_unix_nano: base_ts + 10_000_000,
+            duration_ns: 10_000_000,
+            status_code: "OK".into(),
+            status_message: None,
+            attributes_json: "{}".into(),
+        });
+        batch.push(OtelSpanEntry {
+            trace_id: "trace-reg-2".into(),
+            span_id: "sp-reg-2".into(),
+            parent_span_id: None,
+            service_name: "mu-registry".into(),
+            node_id: "node-a".into(),
+            span_name: "bundle.promote".into(),
+            span_kind: "SERVER".into(),
+            start_time_unix_nano: base_ts + 20_000_000,
+            end_time_unix_nano: base_ts + 35_000_000,
+            duration_ns: 15_000_000,
+            status_code: "OK".into(),
+            status_message: None,
+            attributes_json: "{}".into(),
+        });
+        // > 2,000 newer spans from mu-ci-worker
+        for i in 0..2_100i64 {
+            let t = base_ts + 100_000_000 + i * 1_000;
+            batch.push(OtelSpanEntry {
+                trace_id: format!("trace-worker-{i}"),
+                span_id: format!("sp-worker-{i}"),
+                parent_span_id: None,
+                service_name: "mu-ci-worker".into(),
+                node_id: "worker-riscv64".into(),
+                span_name: "stage.run".into(),
+                span_kind: "INTERNAL".into(),
+                start_time_unix_nano: t,
+                end_time_unix_nano: t + 1_000,
+                duration_ns: 1_000,
+                status_code: "OK".into(),
+                status_message: None,
+                attributes_json: "{}".into(),
+            });
+        }
+        store.insert_spans_batch(&batch).expect("insert spans");
+
+        let resp = list_trace_summaries(
+            &store,
+            &TraceListQuery {
+                filter: TraceListFilter::All,
+                service: Some("mu-registry".into()),
+                status: None,
+                job_id: None,
+                digest: None,
+                limit: 50,
+            },
+        )
+        .expect("list filtered traces");
+        assert_eq!(resp.total, 2);
+        assert_eq!(resp.traces[0].trace_id, "trace-reg-2");
+        assert_eq!(resp.traces[1].trace_id, "trace-reg-1");
     }
 }
