@@ -840,6 +840,7 @@ impl UpstreamHealthChecker {
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
+            ticker.tick().await;
             loop {
                 ticker.tick().await;
                 let upstreams: Vec<Arc<IngressUpstreamState>> = {

@@ -10,7 +10,7 @@ use duckdb::params;
 use serde::{Deserialize, Serialize};
 
 use crate::analytics::causal::{compute_causal_problems_with_exclusions, CausalProblemCard};
-use crate::analytics::exclusions::{is_ci_regression_problem_category, MonitoringExclusions};
+use crate::analytics::exclusions::is_ci_regression_problem_category;
 use crate::analytics::smartscape::{
     evaluate_deterministic_problems_with_exclusions, ProblemCard, ProblemsFeedResponse,
     DEFAULT_SMARTSCAPE_WINDOW_SECS,
@@ -670,7 +670,7 @@ impl SubsystemStatusRegistry {
         let store_healthy = self
             .store
             .as_ref()
-            .map(|s| s.lock_conn().is_ok())
+            .map(HotDuckDbStore::is_conn_healthy)
             .unwrap_or(true);
 
         let mut problems_by_subsystem: BTreeMap<PlatformSubsystemId, Vec<&CausalProblemCard>> =
@@ -1305,61 +1305,63 @@ pub(crate) fn collect_merged_problem_cards(
     window_secs: u64,
     include_error_tests: bool,
 ) -> Result<Vec<CausalProblemCard>, MuObserveError> {
-    let exclusions = MonitoringExclusions::resolve(store);
-    let causal_problems =
-        compute_causal_problems_with_exclusions(store, window_secs, None, &exclusions)?;
+    store.cached_or_compute_problem_cards(window_secs, include_error_tests, |exclusions| {
+        let causal_problems =
+            compute_causal_problems_with_exclusions(store, window_secs, None, exclusions)?;
 
-    let deterministic_feed =
-        evaluate_deterministic_problems_with_exclusions(store, window_secs, None, &exclusions).ok();
-    let mut all_problems = causal_problems;
-    if let Some(feed) = deterministic_feed {
-        for dp in feed.problems {
-            let is_bench = dp.category.eq_ignore_ascii_case("benchmark_regression")
-                || dp.problem_id.starts_with("PROB-BENCH-");
-            let is_test_problem = dp.problem_id.starts_with("PROB-TEST-")
-                || dp.category.eq_ignore_ascii_case("test_flakiness");
-            if is_bench
-                || (is_test_problem
-                    && (!include_error_tests || dp.severity.eq_ignore_ascii_case("warning")))
-            {
-                continue;
-            }
-            let already_present = if is_test_problem {
-                all_problems.iter().any(|cp| cp.problem_id == dp.problem_id)
-            } else {
-                all_problems
-                    .iter()
-                    .any(|cp| cp.impacted_entity == dp.impacted_entity)
-            };
-            if !already_present {
-                all_problems.push(CausalProblemCard {
-                    problem_id: dp.problem_id,
-                    title: dp.title,
-                    severity: dp.severity,
-                    status: dp.status,
-                    category: dp.category,
-                    impacted_entity: dp.impacted_entity.clone(),
-                    slo_metric: dp.slo_metric,
-                    root_cause_service: dp.impacted_entity.clone(),
-                    root_cause_trace_id: dp.root_cause_trace_id,
-                    root_cause_span_id: None,
-                    causal_chain: Vec::new(),
-                    confidence_score: 0.60,
-                    root_cause_error_message: None,
-                    artifact_digest: dp.artifact_digest,
-                    detected_at_ms: dp.detected_at_ms,
-                    summary: dp.summary,
-                    burn_rate_bp: 100,
-                    affected_services: vec![dp.impacted_entity],
-                    ai_diagnosis: None,
-                    maintenance_suppressed: None,
-                    maintenance_subsystem: None,
-                    maintenance_state: None,
-                });
+        let deterministic_feed =
+            evaluate_deterministic_problems_with_exclusions(store, window_secs, None, exclusions)
+                .ok();
+        let mut all_problems = causal_problems;
+        if let Some(feed) = deterministic_feed {
+            for dp in feed.problems {
+                let is_bench = dp.category.eq_ignore_ascii_case("benchmark_regression")
+                    || dp.problem_id.starts_with("PROB-BENCH-");
+                let is_test_problem = dp.problem_id.starts_with("PROB-TEST-")
+                    || dp.category.eq_ignore_ascii_case("test_flakiness");
+                if is_bench
+                    || (is_test_problem
+                        && (!include_error_tests || dp.severity.eq_ignore_ascii_case("warning")))
+                {
+                    continue;
+                }
+                let already_present = if is_test_problem {
+                    all_problems.iter().any(|cp| cp.problem_id == dp.problem_id)
+                } else {
+                    all_problems
+                        .iter()
+                        .any(|cp| cp.impacted_entity == dp.impacted_entity)
+                };
+                if !already_present {
+                    all_problems.push(CausalProblemCard {
+                        problem_id: dp.problem_id,
+                        title: dp.title,
+                        severity: dp.severity,
+                        status: dp.status,
+                        category: dp.category,
+                        impacted_entity: dp.impacted_entity.clone(),
+                        slo_metric: dp.slo_metric,
+                        root_cause_service: dp.impacted_entity.clone(),
+                        root_cause_trace_id: dp.root_cause_trace_id,
+                        root_cause_span_id: None,
+                        causal_chain: Vec::new(),
+                        confidence_score: 0.60,
+                        root_cause_error_message: None,
+                        artifact_digest: dp.artifact_digest,
+                        detected_at_ms: dp.detected_at_ms,
+                        summary: dp.summary,
+                        burn_rate_bp: 100,
+                        affected_services: vec![dp.impacted_entity],
+                        ai_diagnosis: None,
+                        maintenance_suppressed: None,
+                        maintenance_subsystem: None,
+                        maintenance_state: None,
+                    });
+                }
             }
         }
-    }
-    Ok(all_problems)
+        Ok(all_problems)
+    })
 }
 
 fn is_active_runtime_problem_card(card: &CausalProblemCard) -> bool {

@@ -717,7 +717,15 @@ pub fn evaluate_deterministic_problems_with_exclusions(
         let mut canonical_hosts = BTreeSet::new();
         if let Ok(mut ch_stmt) = conn.prepare(
             r#"
-            SELECT node_id, service_name, metric_name, COALESCE(attributes_json, '')
+            SELECT DISTINCT
+                node_id,
+                service_name,
+                metric_name,
+                CASE
+                    WHEN COALESCE(attributes_json, '') ILIKE '%ci_stage_child%'
+                        THEN COALESCE(attributes_json, '')
+                    ELSE ''
+                END AS attr_group
             FROM v_metrics
             WHERE (?1 IS NULL OR timestamp_unix_nano >= ?1)
               AND TRIM(node_id) != ''
@@ -737,7 +745,8 @@ pub fn evaluate_deterministic_problems_with_exclusions(
                     let clean_svc = redactor.redact_str(&raw_svc);
                     if exclusions.is_service_excluded(&raw_svc)
                         || exclusions.is_service_excluded(&clean_svc)
-                        || exclusions.is_attributes_excluded_from_slo(&attrs_json)
+                        || (!attrs_json.is_empty()
+                            && exclusions.is_attributes_excluded_from_slo(&attrs_json))
                     {
                         continue;
                     }
@@ -757,93 +766,63 @@ pub fn evaluate_deterministic_problems_with_exclusions(
         }
 
         if !canonical_hosts.is_empty() {
-            if let Ok(mut hb_stmt) = conn.prepare(
-                r#"
-                SELECT node_id, service_name, attributes_json, MAX(ts_ns) AS last_seen_ns
-                FROM (
-                    SELECT node_id, service_name, COALESCE(attributes_json, '') AS attributes_json, end_time_unix_nano AS ts_ns
-                    FROM v_traces
-                    WHERE (?1 IS NULL OR end_time_unix_nano >= ?1)
-                      AND TRIM(node_id) != ''
-                    UNION ALL
-                    SELECT node_id, service_name, COALESCE(attributes_json, '') AS attributes_json, timestamp_unix_nano AS ts_ns
-                    FROM v_metrics
-                    WHERE (?1 IS NULL OR timestamp_unix_nano >= ?1)
-                      AND TRIM(node_id) != ''
-                    UNION ALL
-                    SELECT node_id, service_name, COALESCE(attributes_json, '') AS attributes_json, timestamp_unix_nano AS ts_ns
-                    FROM v_logs
-                    WHERE (?1 IS NULL OR timestamp_unix_nano >= ?1)
-                      AND TRIM(node_id) != ''
-                )
-                GROUP BY node_id, service_name, attributes_json
-                "#,
-            ) {
-                if let Ok(rows) =
-                    hb_stmt.query_map(params![exclusions.monitoring_since_unix_nano], |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, i64>(3)?,
-                        ))
+            // Fast path: prove healthy hosts from the recent 300s window before scanning history.
+            let recent_since_ns = exclusions
+                .apply_cutoff_floor(anchor_ts.saturating_sub(staleness_threshold_ns))
+                .max(0);
+            let recent_last_seen = query_heartbeat_last_seen_rows(
+                &conn,
+                HeartbeatQueryWindow::Recent(recent_since_ns),
+                &canonical_hosts,
+                exclusions,
+                &redactor,
+            );
+            let missing_hosts: BTreeSet<String> = canonical_hosts
+                .iter()
+                .filter(|host| {
+                    recent_last_seen.get(*host).is_none_or(|(_, last_seen_ns)| {
+                        anchor_ts.saturating_sub(*last_seen_ns) > staleness_threshold_ns
                     })
-                {
-                    let mut node_last_seen: BTreeMap<String, (String, i64)> = BTreeMap::new();
-                    for (raw_node, raw_svc, attrs_json, last_seen_ns) in rows.flatten() {
-                        let clean_svc = redactor.redact_str(&raw_svc);
-                        if exclusions.is_service_excluded(&raw_svc)
-                            || exclusions.is_service_excluded(&clean_svc)
-                            || exclusions.is_attributes_excluded_from_slo(&attrs_json)
-                        {
-                            continue;
-                        }
-                        let clean_node = redactor.redact_host(&raw_node);
-                        if !canonical_hosts.contains(&clean_node) {
-                            continue;
-                        }
-                        node_last_seen
-                            .entry(clean_node)
-                            .and_modify(|(prev_raw, ts)| {
-                                if last_seen_ns > *ts {
-                                    *ts = last_seen_ns;
-                                    *prev_raw = raw_node.clone();
-                                }
-                            })
-                            .or_insert((raw_node, last_seen_ns));
-                    }
+                })
+                .cloned()
+                .collect();
 
-                    for (clean_node, (raw_node, last_seen_ns)) in node_last_seen {
-                        let lag_ns = anchor_ts.saturating_sub(last_seen_ns);
-                        if lag_ns > staleness_threshold_ns {
-                            let last_trace = find_latest_trace_for_node(
-                                &conn,
-                                &raw_node,
-                                exclusions.monitoring_since_unix_nano,
-                                exclusions,
-                            );
-                            let lag_secs = lag_ns / 1_000_000_000;
-                            problems.push(ProblemCard {
-                                problem_id: format!("PROB-HEARTBEAT-{clean_node}"),
-                                title: format!("Node Heartbeat Staleness on {clean_node}"),
-                                severity: "warning".into(),
-                                status: "OPEN".into(),
-                                category: "heartbeat_staleness".into(),
-                                impacted_entity: clean_node.clone(),
-                                slo_metric: format!(
-                                    "heartbeat_lag_secs={lag_secs}s (threshold=300s)"
-                                ),
-                                root_cause_trace_id: last_trace,
-                                artifact_digest: None,
-                                detected_at_ms,
-                                summary: format!(
-                                    "Host '{clean_node}' last reported telemetry {lag_secs}s ago"
-                                ),
-                                maintenance_suppressed: None,
-                                maintenance_subsystem: None,
-                                maintenance_state: None,
-                            });
-                        }
+            if !missing_hosts.is_empty() {
+                let historical_last_seen = query_heartbeat_last_seen_rows(
+                    &conn,
+                    HeartbeatQueryWindow::Full(exclusions.monitoring_since_unix_nano),
+                    &missing_hosts,
+                    exclusions,
+                    &redactor,
+                );
+                for (clean_node, (raw_node, last_seen_ns)) in historical_last_seen {
+                    let lag_ns = anchor_ts.saturating_sub(last_seen_ns);
+                    if lag_ns > staleness_threshold_ns {
+                        let last_trace = find_latest_trace_for_node(
+                            &conn,
+                            &raw_node,
+                            exclusions.monitoring_since_unix_nano,
+                            exclusions,
+                        );
+                        let lag_secs = lag_ns / 1_000_000_000;
+                        problems.push(ProblemCard {
+                            problem_id: format!("PROB-HEARTBEAT-{clean_node}"),
+                            title: format!("Node Heartbeat Staleness on {clean_node}"),
+                            severity: "warning".into(),
+                            status: "OPEN".into(),
+                            category: "heartbeat_staleness".into(),
+                            impacted_entity: clean_node.clone(),
+                            slo_metric: format!("heartbeat_lag_secs={lag_secs}s (threshold=300s)"),
+                            root_cause_trace_id: last_trace,
+                            artifact_digest: None,
+                            detected_at_ms,
+                            summary: format!(
+                                "Host '{clean_node}' last reported telemetry {lag_secs}s ago"
+                            ),
+                            maintenance_suppressed: None,
+                            maintenance_subsystem: None,
+                            maintenance_state: None,
+                        });
                     }
                 }
             }
@@ -1007,6 +986,127 @@ pub fn evaluate_deterministic_problems_with_exclusions(
         suppressed_problems: Vec::new(),
         problems,
     })
+}
+
+#[derive(Clone, Copy)]
+enum HeartbeatQueryWindow {
+    Recent(i64),
+    Full(Option<i64>),
+}
+
+fn query_heartbeat_last_seen_rows(
+    conn: &duckdb::Connection,
+    window: HeartbeatQueryWindow,
+    target_hosts: &BTreeSet<String>,
+    exclusions: &MonitoringExclusions,
+    redactor: &PrivacyRedactor,
+) -> BTreeMap<String, (String, i64)> {
+    let sql = match window {
+        HeartbeatQueryWindow::Recent(_) => {
+            r#"
+            SELECT
+                node_id,
+                service_name,
+                CASE
+                    WHEN COALESCE(attributes_json, '') ILIKE '%ci_stage_child%'
+                        THEN COALESCE(attributes_json, '')
+                    ELSE ''
+                END AS attr_group,
+                MAX(ts_ns) AS last_seen_ns
+            FROM (
+                SELECT node_id, service_name, attributes_json, end_time_unix_nano AS ts_ns
+                FROM v_traces
+                WHERE end_time_unix_nano >= ?1
+                  AND TRIM(node_id) != ''
+                UNION ALL
+                SELECT node_id, service_name, attributes_json, timestamp_unix_nano AS ts_ns
+                FROM v_metrics
+                WHERE timestamp_unix_nano >= ?1
+                  AND TRIM(node_id) != ''
+                UNION ALL
+                SELECT node_id, service_name, attributes_json, timestamp_unix_nano AS ts_ns
+                FROM v_logs
+                WHERE timestamp_unix_nano >= ?1
+                  AND TRIM(node_id) != ''
+            )
+            GROUP BY 1, 2, 3
+            "#
+        }
+        HeartbeatQueryWindow::Full(_) => {
+            r#"
+            SELECT
+                node_id,
+                service_name,
+                CASE
+                    WHEN COALESCE(attributes_json, '') ILIKE '%ci_stage_child%'
+                        THEN COALESCE(attributes_json, '')
+                    ELSE ''
+                END AS attr_group,
+                MAX(ts_ns) AS last_seen_ns
+            FROM (
+                SELECT node_id, service_name, attributes_json, end_time_unix_nano AS ts_ns
+                FROM v_traces
+                WHERE (?1 IS NULL OR end_time_unix_nano >= ?1)
+                  AND TRIM(node_id) != ''
+                UNION ALL
+                SELECT node_id, service_name, attributes_json, timestamp_unix_nano AS ts_ns
+                FROM v_metrics
+                WHERE (?1 IS NULL OR timestamp_unix_nano >= ?1)
+                  AND TRIM(node_id) != ''
+                UNION ALL
+                SELECT node_id, service_name, attributes_json, timestamp_unix_nano AS ts_ns
+                FROM v_logs
+                WHERE (?1 IS NULL OR timestamp_unix_nano >= ?1)
+                  AND TRIM(node_id) != ''
+            )
+            GROUP BY 1, 2, 3
+            "#
+        }
+    };
+
+    let mut node_last_seen: BTreeMap<String, (String, i64)> = BTreeMap::new();
+    let Ok(mut stmt) = conn.prepare(sql) else {
+        return node_last_seen;
+    };
+    let mapper = |r: &duckdb::Row<'_>| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)?,
+        ))
+    };
+    let rows = match window {
+        HeartbeatQueryWindow::Recent(ts) => stmt.query_map(params![ts], mapper),
+        HeartbeatQueryWindow::Full(ts_opt) => stmt.query_map(params![ts_opt], mapper),
+    };
+    let Ok(rows) = rows else {
+        return node_last_seen;
+    };
+
+    for (raw_node, raw_svc, attrs_json, last_seen_ns) in rows.flatten() {
+        let clean_svc = redactor.redact_str(&raw_svc);
+        if exclusions.is_service_excluded(&raw_svc)
+            || exclusions.is_service_excluded(&clean_svc)
+            || (!attrs_json.is_empty() && exclusions.is_attributes_excluded_from_slo(&attrs_json))
+        {
+            continue;
+        }
+        let clean_node = redactor.redact_host(&raw_node);
+        if !target_hosts.contains(&clean_node) {
+            continue;
+        }
+        node_last_seen
+            .entry(clean_node)
+            .and_modify(|(prev_raw, ts)| {
+                if last_seen_ns > *ts {
+                    *ts = last_seen_ns;
+                    *prev_raw = raw_node.clone();
+                }
+            })
+            .or_insert((raw_node, last_seen_ns));
+    }
+    node_last_seen
 }
 
 fn is_host_daemon_metric(service_name: &str, metric_name: &str) -> bool {

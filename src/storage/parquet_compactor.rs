@@ -251,6 +251,9 @@ impl ParquetCompactor {
         }
 
         register_unified_views(&conn, Some(&self.config.parquet_root))?;
+        if !report.parquet_files_written.is_empty() {
+            store.bump_write_seq();
+        }
         Ok(report)
     }
 
@@ -328,6 +331,9 @@ impl ParquetCompactor {
         }
 
         register_unified_views(&conn, Some(&self.config.parquet_root))?;
+        if pruned > 0 {
+            store.bump_write_seq();
+        }
         Ok(pruned)
     }
 }
