@@ -25,8 +25,8 @@ use crate::analytics::smartscape::{compute_smartscape_topology, DEFAULT_SMARTSCA
 use crate::error::MuObserveError;
 use crate::ingress::{IngressEngine, UpstreamHealthChecker};
 use crate::server::auth::{
-    authorize_http_any_read, authorize_http_request, MuAuthFolioVerifier, ObsAuthVerifier,
-    ObsPermission,
+    authorize_http_any_read, authorize_http_request, AuthContext, MuAuthFolioVerifier,
+    ObsAuthVerifier, ObsPermission,
 };
 use crate::server::sanitize::PrivacyRedactor;
 use crate::server::subsystem_status::{
@@ -527,13 +527,52 @@ async fn handle_get_health(State(store): State<HotDuckDbStore>) -> Response {
     }
 }
 
+async fn authorize_request_async(
+    auth: &Arc<dyn ObsAuthVerifier>,
+    headers: &HeaderMap,
+    permission: ObsPermission,
+) -> Result<AuthContext, Box<Response>> {
+    let auth_clone = Arc::clone(auth);
+    let headers_clone = headers.clone();
+    tokio::task::spawn_blocking(move || {
+        authorize_http_request(&*auth_clone, &headers_clone, permission)
+    })
+    .await
+    .map_err(|e| {
+        Box::new(json_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &e.to_string(),
+        ))
+    })?
+}
+
+async fn authorize_any_read_async(
+    auth: &Arc<dyn ObsAuthVerifier>,
+    headers: &HeaderMap,
+    permissions: &'static [ObsPermission],
+) -> Result<AuthContext, Box<Response>> {
+    let auth_clone = Arc::clone(auth);
+    let headers_clone = headers.clone();
+    tokio::task::spawn_blocking(move || {
+        authorize_http_any_read(&*auth_clone, &headers_clone, permissions)
+    })
+    .await
+    .map_err(|e| {
+        Box::new(json_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &e.to_string(),
+        ))
+    })?
+}
+
 async fn handle_get_smartscape(
     State(store): State<HotDuckDbStore>,
     State(auth): State<Arc<dyn ObsAuthVerifier>>,
     headers: HeaderMap,
     q_res: Result<Query<SmartscapeQueryParams>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
-    if let Err(resp) = authorize_http_request(&*auth, &headers, ObsPermission::SmartscapeRead) {
+    if let Err(resp) = authorize_request_async(&auth, &headers, ObsPermission::SmartscapeRead).await
+    {
         return *resp;
     }
     let Query(params) = match q_res {
@@ -618,7 +657,7 @@ async fn handle_get_problems(
     headers: HeaderMap,
     q_res: Result<Query<SmartscapeQueryParams>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
-    if let Err(resp) = authorize_http_request(&*auth, &headers, ObsPermission::ProblemsRead) {
+    if let Err(resp) = authorize_request_async(&auth, &headers, ObsPermission::ProblemsRead).await {
         return *resp;
     }
     let Query(params) = match q_res {
@@ -701,8 +740,8 @@ async fn handle_get_problem_events_sse(
     State(auth): State<Arc<dyn ObsAuthVerifier>>,
     headers: HeaderMap,
 ) -> Response {
-    let ctx = match authorize_http_any_read(
-        &*auth,
+    let ctx = match authorize_any_read_async(
+        &auth,
         &headers,
         &[
             ObsPermission::ProblemsRead,
@@ -711,7 +750,9 @@ async fn handle_get_problem_events_sse(
             ObsPermission::LogsRead,
             ObsPermission::IngressRead,
         ],
-    ) {
+    )
+    .await
+    {
         Ok(ctx) => ctx,
         Err(resp) => return *resp,
     };
@@ -882,7 +923,8 @@ async fn handle_get_subsystems(
     State(auth): State<Arc<dyn ObsAuthVerifier>>,
     headers: HeaderMap,
 ) -> Response {
-    let ctx = match authorize_http_request(&*auth, &headers, ObsPermission::SystemStatusRead) {
+    let ctx = match authorize_request_async(&auth, &headers, ObsPermission::SystemStatusRead).await
+    {
         Ok(ctx) => ctx,
         Err(resp) => return *resp,
     };
@@ -908,13 +950,14 @@ async fn handle_get_subsystems(
 async fn execute_subsystem_maintenance_command(
     subsystems: &SubsystemStatusRegistry,
     engine: &IngressEngine,
-    auth: &dyn ObsAuthVerifier,
+    auth: &Arc<dyn ObsAuthVerifier>,
     headers: &HeaderMap,
     subsystem_id: &str,
     build_cmd: impl FnOnce(Option<String>) -> Result<MaintenanceCommand, (StatusCode, String)>,
 ) -> Response {
     let auth_ctx =
-        match authorize_http_request(auth, headers, ObsPermission::PlatformMaintenanceWrite) {
+        match authorize_request_async(auth, headers, ObsPermission::PlatformMaintenanceWrite).await
+        {
             Ok(ctx) => ctx,
             Err(resp) => return *resp,
         };
@@ -947,7 +990,7 @@ async fn handle_put_subsystem_maintenance(
     execute_subsystem_maintenance_command(
         &subsystems,
         &engine,
-        &*auth,
+        &auth,
         &headers,
         &subsystem_id,
         move |subject| {
@@ -974,7 +1017,7 @@ async fn handle_delete_subsystem_maintenance(
     execute_subsystem_maintenance_command(
         &subsystems,
         &engine,
-        &*auth,
+        &auth,
         &headers,
         &subsystem_id,
         |subject| {
@@ -992,14 +1035,16 @@ async fn handle_get_monitoring_exclusions(
     State(auth): State<Arc<dyn ObsAuthVerifier>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = authorize_http_any_read(
-        &*auth,
+    if let Err(resp) = authorize_any_read_async(
+        &auth,
         &headers,
         &[
             ObsPermission::PlatformMaintenanceRead,
             ObsPermission::ProblemsRead,
         ],
-    ) {
+    )
+    .await
+    {
         return *resp;
     }
     let status = MonitoringExclusions::resolve_status(&store);
@@ -1016,7 +1061,9 @@ async fn handle_put_monitoring_exclusions(
     >,
 ) -> Response {
     let auth_ctx =
-        match authorize_http_request(&*auth, &headers, ObsPermission::PlatformMaintenanceWrite) {
+        match authorize_request_async(&auth, &headers, ObsPermission::PlatformMaintenanceWrite)
+            .await
+        {
             Ok(ctx) => ctx,
             Err(resp) => return *resp,
         };
@@ -1038,7 +1085,7 @@ async fn handle_get_ingress_routes(
     State(auth): State<Arc<dyn ObsAuthVerifier>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = authorize_http_request(&*auth, &headers, ObsPermission::IngressRead) {
+    if let Err(resp) = authorize_request_async(&auth, &headers, ObsPermission::IngressRead).await {
         return *resp;
     }
     let routes = engine.get_route_dtos().await;
@@ -1050,7 +1097,7 @@ async fn handle_get_ingress_upstreams(
     State(auth): State<Arc<dyn ObsAuthVerifier>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = authorize_http_request(&*auth, &headers, ObsPermission::IngressRead) {
+    if let Err(resp) = authorize_request_async(&auth, &headers, ObsPermission::IngressRead).await {
         return *resp;
     }
     let upstreams = engine.get_upstream_dtos().await;
@@ -1062,7 +1109,7 @@ async fn handle_get_ingress_overview(
     State(auth): State<Arc<dyn ObsAuthVerifier>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = authorize_http_request(&*auth, &headers, ObsPermission::IngressRead) {
+    if let Err(resp) = authorize_request_async(&auth, &headers, ObsPermission::IngressRead).await {
         return *resp;
     }
     let overview = engine.get_overview_dto().await;
@@ -1195,7 +1242,7 @@ async fn handle_post_ingress_route(
     headers: HeaderMap,
     payload_res: Result<Json<IngressRouteCreateRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    if let Err(resp) = authorize_http_request(&*auth, &headers, ObsPermission::IngressWrite) {
+    if let Err(resp) = authorize_request_async(&auth, &headers, ObsPermission::IngressWrite).await {
         return *resp;
     }
 
@@ -1250,7 +1297,7 @@ async fn handle_post_ingress_tls(
         axum::extract::rejection::JsonRejection,
     >,
 ) -> Response {
-    if let Err(resp) = authorize_http_request(&*auth, &headers, ObsPermission::IngressWrite) {
+    if let Err(resp) = authorize_request_async(&auth, &headers, ObsPermission::IngressWrite).await {
         return *resp;
     }
 
@@ -1530,7 +1577,7 @@ async fn handle_get_log_facets(
     headers: HeaderMap,
     q_res: Result<Query<LogFacetsParams>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
-    if let Err(resp) = authorize_http_request(&*auth, &headers, ObsPermission::LogsRead) {
+    if let Err(resp) = authorize_request_async(&auth, &headers, ObsPermission::LogsRead).await {
         return *resp;
     }
     let Query(params) = match q_res {
@@ -1624,7 +1671,7 @@ async fn handle_get_traces(
     headers: HeaderMap,
     q_res: Result<Query<TraceListQueryParams>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
-    if let Err(resp) = authorize_http_request(&*auth, &headers, ObsPermission::TracesRead) {
+    if let Err(resp) = authorize_request_async(&auth, &headers, ObsPermission::TracesRead).await {
         return *resp;
     }
     let Query(params) = match q_res {
@@ -1697,7 +1744,7 @@ async fn handle_get_trace_purepath(
     headers: HeaderMap,
     AxumPath(trace_id): AxumPath<String>,
 ) -> Response {
-    if let Err(resp) = authorize_http_request(&*auth, &headers, ObsPermission::TracesRead) {
+    if let Err(resp) = authorize_request_async(&auth, &headers, ObsPermission::TracesRead).await {
         return *resp;
     }
     if let Err(msg) = validate_safe_filter_token(&trace_id) {
@@ -1720,7 +1767,7 @@ async fn handle_get_logs(
     headers: HeaderMap,
     q_res: Result<Query<LogsQueryParams>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
-    let ctx = match authorize_http_request(&*auth, &headers, ObsPermission::LogsRead) {
+    let ctx = match authorize_request_async(&auth, &headers, ObsPermission::LogsRead).await {
         Ok(ctx) => ctx,
         Err(resp) => return *resp,
     };
@@ -1823,7 +1870,7 @@ async fn handle_get_job_log(
     headers: HeaderMap,
     AxumPath(job_id): AxumPath<String>,
 ) -> Response {
-    let ctx = match authorize_http_request(&*auth, &headers, ObsPermission::LogsRead) {
+    let ctx = match authorize_request_async(&auth, &headers, ObsPermission::LogsRead).await {
         Ok(ctx) => ctx,
         Err(resp) => return *resp,
     };
@@ -2201,7 +2248,7 @@ async fn handle_get_metrics(
     headers: HeaderMap,
     q_res: Result<Query<MetricsQueryParams>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
-    if let Err(resp) = authorize_http_request(&*auth, &headers, ObsPermission::MetricsRead) {
+    if let Err(resp) = authorize_request_async(&auth, &headers, ObsPermission::MetricsRead).await {
         return *resp;
     }
     let Query(params) = match q_res {
@@ -2414,7 +2461,7 @@ async fn handle_get_store_status(
     State(auth): State<Arc<dyn ObsAuthVerifier>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = authorize_http_request(&*auth, &headers, ObsPermission::StoreRead) {
+    if let Err(resp) = authorize_request_async(&auth, &headers, ObsPermission::StoreRead).await {
         return *resp;
     }
     match collect_storage_health_status(&store) {
