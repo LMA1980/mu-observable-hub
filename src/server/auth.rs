@@ -175,7 +175,6 @@ pub struct IntrospectionClientConfig {
 
 #[derive(Debug, Clone)]
 struct ParsedEndpoint {
-    is_https: bool,
     host: String,
     port: u16,
     base_path: String,
@@ -225,7 +224,7 @@ struct CachedSessionEntry {
 #[derive(Debug)]
 struct IntrospectionRuntime {
     sessions_endpoint: Result<ParsedEndpoint, String>,
-    tls_config: Result<Option<Arc<ClientConfig>>, String>,
+    tls_config: Result<Arc<ClientConfig>, String>,
     cache_ttl_ms: u64,
     cache: Arc<RwLock<HashMap<String, CachedSessionEntry>>>,
     stop_flag: Arc<AtomicBool>,
@@ -244,31 +243,23 @@ impl IntrospectionRuntime {
             Some(raw) => parse_introspection_endpoint(raw, true),
             None => sessions_endpoint.clone(),
         };
-        let needs_https = sessions_endpoint.as_ref().is_ok_and(|e| e.is_https)
-            || events_endpoint.as_ref().is_ok_and(|e| e.is_https);
-
-        let tls_config = if needs_https {
-            build_mtls_client_config(
-                cfg.ca_cert_pem.as_deref(),
-                cfg.client_cert_pem.as_deref(),
-                cfg.client_key_pem.as_deref(),
-            )
-            .map(Some)
-        } else {
-            Ok(None)
-        };
+        let tls_config = build_mtls_client_config(
+            cfg.ca_cert_pem.as_deref(),
+            cfg.client_cert_pem.as_deref(),
+            cfg.client_key_pem.as_deref(),
+        );
 
         let cache_ttl_ms = cfg.cache_ttl_ms.clamp(100, 300_000);
         let cache = Arc::new(RwLock::new(HashMap::new()));
         let stop_flag = Arc::new(AtomicBool::new(false));
 
-        if let (Ok(ev_ep), Ok(tls_opt)) = (events_endpoint.clone(), tls_config.clone()) {
+        if let (Ok(ev_ep), Ok(tls_cfg)) = (events_endpoint.clone(), tls_config.clone()) {
             let ev_cache = Arc::clone(&cache);
             let ev_stop = Arc::clone(&stop_flag);
             let _ = std::thread::Builder::new()
                 .name("mu-auth-sse-invalidator".to_string())
                 .spawn(move || {
-                    run_sse_invalidation_loop(ev_ep, tls_opt, ev_cache, ev_stop);
+                    run_sse_invalidation_loop(ev_ep, tls_cfg, ev_cache, ev_stop);
                 });
         }
 
@@ -322,11 +313,11 @@ impl IntrospectionRuntime {
                 message: "Unauthorized: auth introspection endpoint misconfigured",
                 realm: "mu-observe",
             })?;
-            let tls_opt = self.tls_config.as_ref().map_err(|_| AuthRejection {
+            let tls_cfg = self.tls_config.as_ref().map_err(|_| AuthRejection {
                 message: "Unauthorized: mTLS client credentials unavailable for introspection",
                 realm: "mu-observe",
             })?;
-            let fetched = match fetch_session_blocking(endpoint, tls_opt.as_ref(), login.trim()) {
+            let fetched = match fetch_session_blocking(endpoint, tls_cfg, login.trim()) {
                 Ok(sess) => sess,
                 Err(_) => {
                     self.invalidate(&login_lower);
@@ -1275,13 +1266,9 @@ fn parse_introspection_endpoint(
     keep_explicit_path: bool,
 ) -> Result<ParsedEndpoint, String> {
     let trimmed = raw_url.trim();
-    let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        (false, r)
-    } else {
-        return Err("Unsupported introspection URL scheme".to_string());
-    };
+    let rest = trimmed
+        .strip_prefix("https://")
+        .ok_or_else(|| "Introspection URL must use https:// (mTLS required)".to_string())?;
 
     let (authority, raw_path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
@@ -1302,11 +1289,7 @@ fn parse_introspection_endpoint(
                 .parse::<u16>()
                 .map_err(|_| "Invalid port".to_string())?
         } else if rem.is_empty() {
-            if is_https {
-                443
-            } else {
-                80
-            }
+            443
         } else {
             return Err("Malformed IPv6 authority".to_string());
         };
@@ -1317,7 +1300,7 @@ fn parse_introspection_endpoint(
             .map_err(|_| "Invalid port".to_string())?;
         (h.to_string(), p)
     } else {
-        (authority.to_string(), if is_https { 443 } else { 80 })
+        (authority.to_string(), 443)
     };
 
     let explicit_path = if keep_explicit_path && !raw_path.is_empty() && raw_path != "/" {
@@ -1335,7 +1318,6 @@ fn parse_introspection_endpoint(
     }
 
     Ok(ParsedEndpoint {
-        is_https,
         host,
         port,
         base_path,
@@ -1407,7 +1389,7 @@ fn connect_blocking_tcp(host: &str, port: u16) -> Result<TcpStream, String> {
 
 fn fetch_session_blocking(
     endpoint: &ParsedEndpoint,
-    tls_cfg: Option<&Arc<ClientConfig>>,
+    tls_cfg: &Arc<ClientConfig>,
     login: &str,
 ) -> Result<SessionIntrospectionResponse, String> {
     let path = endpoint.session_path(login)?;
@@ -1417,30 +1399,18 @@ fn fetch_session_blocking(
     );
 
     let tcp = connect_blocking_tcp(&endpoint.host, endpoint.port)?;
-    let raw_bytes = if endpoint.is_https {
-        let cfg = tls_cfg.ok_or_else(|| "Missing mTLS client config".to_string())?;
-        let server_name = ServerName::try_from(endpoint.host.clone())
-            .map_err(|e| format!("Invalid TLS server name '{}': {e}", endpoint.host))?;
-        let conn = ClientConnection::new(Arc::clone(cfg), server_name)
-            .map_err(|e| format!("TLS client init failed: {e}"))?;
-        let mut tls_stream = StreamOwned::new(conn, tcp);
-        tls_stream
-            .write_all(req.as_bytes())
-            .map_err(|e| format!("mTLS write failed: {e}"))?;
-        tls_stream
-            .flush()
-            .map_err(|e| format!("mTLS flush failed: {e}"))?;
-        read_bounded_http_response(&mut tls_stream)?
-    } else {
-        let mut stream = tcp;
-        stream
-            .write_all(req.as_bytes())
-            .map_err(|e| format!("HTTP write failed: {e}"))?;
-        stream
-            .flush()
-            .map_err(|e| format!("HTTP flush failed: {e}"))?;
-        read_bounded_http_response(&mut stream)?
-    };
+    let server_name = ServerName::try_from(endpoint.host.clone())
+        .map_err(|e| format!("Invalid TLS server name '{}': {e}", endpoint.host))?;
+    let conn = ClientConnection::new(Arc::clone(tls_cfg), server_name)
+        .map_err(|e| format!("TLS client init failed: {e}"))?;
+    let mut tls_stream = StreamOwned::new(conn, tcp);
+    tls_stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("mTLS write failed: {e}"))?;
+    tls_stream
+        .flush()
+        .map_err(|e| format!("mTLS flush failed: {e}"))?;
+    let raw_bytes = read_bounded_http_response(&mut tls_stream)?;
 
     let (status, body) = parse_http_response(&raw_bytes)?;
     if status != 200 {
@@ -1572,7 +1542,7 @@ fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>, String> {
 
 fn run_sse_invalidation_loop(
     endpoint: ParsedEndpoint,
-    tls_cfg: Option<Arc<ClientConfig>>,
+    tls_cfg: Arc<ClientConfig>,
     cache: Arc<RwLock<HashMap<String, CachedSessionEntry>>>,
     stop_flag: Arc<AtomicBool>,
 ) {
@@ -1585,23 +1555,12 @@ fn run_sse_invalidation_loop(
     while !stop_flag.load(Ordering::Acquire) {
         if let Ok(tcp) = connect_blocking_tcp(&endpoint.host, endpoint.port) {
             let _ = tcp.set_read_timeout(Some(SSE_READ_POLL_TIMEOUT));
-            if endpoint.is_https {
-                if let Some(ref cfg) = tls_cfg {
-                    if let Ok(server_name) = ServerName::try_from(endpoint.host.clone()) {
-                        if let Ok(conn) = ClientConnection::new(Arc::clone(cfg), server_name) {
-                            let mut tls_stream = StreamOwned::new(conn, tcp);
-                            if tls_stream.write_all(req.as_bytes()).is_ok()
-                                && tls_stream.flush().is_ok()
-                            {
-                                consume_sse_stream(&mut tls_stream, &cache, &stop_flag);
-                            }
-                        }
+            if let Ok(server_name) = ServerName::try_from(endpoint.host.clone()) {
+                if let Ok(conn) = ClientConnection::new(Arc::clone(&tls_cfg), server_name) {
+                    let mut tls_stream = StreamOwned::new(conn, tcp);
+                    if tls_stream.write_all(req.as_bytes()).is_ok() && tls_stream.flush().is_ok() {
+                        consume_sse_stream(&mut tls_stream, &cache, &stop_flag);
                     }
-                }
-            } else {
-                let mut stream = tcp;
-                if stream.write_all(req.as_bytes()).is_ok() && stream.flush().is_ok() {
-                    consume_sse_stream(&mut stream, &cache, &stop_flag);
                 }
             }
         }

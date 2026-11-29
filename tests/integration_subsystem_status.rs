@@ -1547,7 +1547,7 @@ async fn test_logs_http_redaction_gated_by_obs_unredacted_read() {
                 .unwrap();
         assert_eq!(parsed.logs.len(), 1);
         let item = &parsed.logs[0];
-        assert!(item.body.contains("<path-redacted>"), "body={}", item.body);
+        assert!(item.body.contains("<path-redacted>"));
         assert!(!item.body.contains("/Users/builder/workspace/src/lib.rs"));
         assert!(!item.body.contains("10.20.30.40"));
         assert!(!item.body.contains("secret-bearer-val"));
