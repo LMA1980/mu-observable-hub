@@ -1374,12 +1374,16 @@ fn build_mtls_client_config(
 }
 
 fn connect_blocking_tcp(host: &str, port: u16) -> Result<TcpStream, String> {
-    let mut addrs = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| format!("DNS resolution failed for {host}:{port}: {e}"))?;
-    let addr = addrs
-        .next()
-        .ok_or_else(|| format!("No socket addresses resolved for {host}:{port}"))?;
+    let addr = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        std::net::SocketAddr::new(ip, port)
+    } else {
+        let mut addrs = (host, port)
+            .to_socket_addrs()
+            .map_err(|e| format!("DNS resolution failed for {host}:{port}: {e}"))?;
+        addrs
+            .next()
+            .ok_or_else(|| format!("No socket addresses resolved for {host}:{port}"))?
+    };
     let stream = TcpStream::connect_timeout(&addr, INTROSPECTION_IO_TIMEOUT)
         .map_err(|e| format!("TCP connect failed to {host}:{port}: {e}"))?;
     let _ = stream.set_read_timeout(Some(INTROSPECTION_IO_TIMEOUT));
@@ -2163,6 +2167,7 @@ mod tests {
         }));
         let session_hits = Arc::new(AtomicUsize::new(0));
         let (sse_tx, _) = tokio::sync::broadcast::channel::<String>(16);
+        let sse_ready = Arc::new(AtomicBool::new(false));
 
         let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -2173,6 +2178,7 @@ mod tests {
         let srv_state = Arc::clone(&shared_state);
         let srv_hits = Arc::clone(&session_hits);
         let srv_sse_tx = sse_tx.clone();
+        let srv_sse_ready = Arc::clone(&sse_ready);
         let srv_stop = Arc::clone(&server_stop);
         let srv_thread = std::thread::spawn(move || {
             while !srv_stop.load(Ordering::Acquire) {
@@ -2184,7 +2190,8 @@ mod tests {
                         let cfg = Arc::clone(&server_cfg);
                         let st = Arc::clone(&srv_state);
                         let hits = Arc::clone(&srv_hits);
-                        let mut rx = srv_sse_tx.subscribe();
+                        let sse_tx_conn = srv_sse_tx.clone();
+                        let sse_ready_conn = Arc::clone(&srv_sse_ready);
                         let stop = Arc::clone(&srv_stop);
                         std::thread::spawn(move || {
                             let Ok(conn) = rustls::ServerConnection::new(cfg) else {
@@ -2198,10 +2205,12 @@ mod tests {
                             let req_str = String::from_utf8_lossy(&req_buf[..n]);
                             let first_line = req_str.lines().next().unwrap_or("");
                             if first_line.starts_with("GET /internal/auth/v1/events ") {
+                                let mut rx = sse_tx_conn.subscribe();
                                 let _ = tls.write_all(
                                     b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n",
                                 );
                                 let _ = tls.flush();
+                                sse_ready_conn.store(true, Ordering::Release);
                                 while !stop.load(Ordering::Acquire) {
                                     match rx.try_recv() {
                                         Ok(payload) => {
@@ -2259,13 +2268,24 @@ mod tests {
             Some("edge-secret-mtls"),
             &["folio:system:status"],
             IntrospectionClientConfig {
-                introspection_url: format!("https://localhost:{port}"),
+                introspection_url: format!("https://127.0.0.1:{port}"),
                 events_url: None,
                 ca_cert_pem: Some(ca_cert.pem()),
                 client_cert_pem: Some(cli_cert.pem()),
                 client_key_pem: Some(cli_key.serialize_pem()),
                 cache_ttl_ms: 15_000,
             },
+        );
+        // Ensure background SSE invalidator connected and subscribed before testing SSE pushes
+        for _ in 0..80 {
+            if sse_ready.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            sse_ready.load(Ordering::Acquire),
+            "background mTLS SSE invalidator did not connect in time"
         );
         // Static binding must NOT bypass live introspection when introspection is enabled
         verifier.bind_principal(
