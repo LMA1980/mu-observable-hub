@@ -1282,3 +1282,188 @@ async fn test_mcp_server_router_with_ingress_serves_mcp_and_console_without_over
         assert_eq!(resp.status(), StatusCode::OK, "path={path}");
     }
 }
+
+#[tokio::test]
+async fn test_subsystems_http_reflects_active_runtime_problem_and_scopes_platform() {
+    let store = HotDuckDbStore::open_in_memory().expect("open store");
+    let now_ts = 1_700_000_500_000_000_000i64;
+    seed_problem_span(&store, "trace-reg-fail", "mu-registry", now_ts);
+
+    let ingress = IngressEngine::new(store.clone(), "node-a".into());
+    // Healthy upstream probe must not mask an active runtime SLO/causal degradation
+    ingress.add_route(
+        "r-mu-registry",
+        "/reg",
+        "https://192.0.2.10:8443",
+        "mu-registry",
+        true,
+        false,
+    );
+
+    let verifier = Arc::new(MuAuthFolioVerifier::public_status_only(Some(
+        "edge-secret-rt",
+    )));
+    verifier.bind_principal("rt-viewer", 1, &["viewer"], RoleLeases::default());
+    verifier.bind_principal(
+        "rt-admin",
+        1,
+        &["viewer", "platform-admin"],
+        RoleLeases::default(),
+    );
+    verifier
+        .activate_timed_role("rt-admin", "platform-admin", true, epoch_ms_now())
+        .expect("timed lease activated");
+    let auth: Arc<dyn ObsAuthVerifier> = verifier;
+    let router = build_console_api_router_with_auth(store, ingress, auth);
+
+    // 1. Authenticated caller sees `repository` degraded with PROB-CAUSAL-mu-registry-mu-registry,
+    // while `observability` and `platform` remain `live` (degraded_or_offline_count == 1).
+    let auth_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/obs/v1/status/subsystems")
+                .header(HEADER_PROXY_SECRET, "edge-secret-rt")
+                .header(HEADER_FORWARDED_USER, "rt-viewer")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(auth_resp.status(), StatusCode::OK);
+    let auth_snap: SubsystemsStatusResponse =
+        serde_json::from_slice(&auth_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(auth_snap.overall_state, SubsystemHealthState::Degraded);
+    assert_eq!(auth_snap.degraded_or_offline_count, 1);
+
+    let repo_auth = auth_snap
+        .subsystems
+        .iter()
+        .find(|s| s.id == PlatformSubsystemId::Repository)
+        .unwrap();
+    assert_eq!(repo_auth.state, SubsystemHealthState::Degraded);
+    assert_eq!(repo_auth.mode, SubsystemOverrideMode::Auto);
+    assert_eq!(repo_auth.upstream_health.as_deref(), Some("HEALTHY"));
+    assert!(
+        repo_auth
+            .summary
+            .contains("PROB-CAUSAL-mu-registry-mu-registry"),
+        "unexpected summary: {}",
+        repo_auth.summary
+    );
+
+    let obs_auth = auth_snap
+        .subsystems
+        .iter()
+        .find(|s| s.id == PlatformSubsystemId::Observability)
+        .unwrap();
+    assert_eq!(obs_auth.state, SubsystemHealthState::Live);
+
+    let plat_auth = auth_snap
+        .subsystems
+        .iter()
+        .find(|s| s.id == PlatformSubsystemId::Platform)
+        .unwrap();
+    assert_eq!(plat_auth.state, SubsystemHealthState::Live);
+
+    // 2. Anonymous-redacted caller sees `repository` degraded with generic redacted summary,
+    // `observability` and `platform` live, overall_state == "degraded", degraded_or_offline_count == 1.
+    let anon_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/obs/v1/status/subsystems")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(anon_resp.status(), StatusCode::OK);
+    let anon_snap: SubsystemsStatusResponse =
+        serde_json::from_slice(&anon_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(anon_snap.overall_state, SubsystemHealthState::Degraded);
+    assert_eq!(anon_snap.degraded_or_offline_count, 1);
+
+    let repo_anon = anon_snap
+        .subsystems
+        .iter()
+        .find(|s| s.id == PlatformSubsystemId::Repository)
+        .unwrap();
+    assert_eq!(repo_anon.state, SubsystemHealthState::Degraded);
+    assert_eq!(repo_anon.summary, "Degraded operation");
+    assert_eq!(repo_anon.upstream_health, None);
+    assert_eq!(repo_anon.updated_by, None);
+
+    let obs_anon = anon_snap
+        .subsystems
+        .iter()
+        .find(|s| s.id == PlatformSubsystemId::Observability)
+        .unwrap();
+    assert_eq!(obs_anon.state, SubsystemHealthState::Live);
+    assert_eq!(obs_anon.summary, "Operational");
+
+    let plat_anon = anon_snap
+        .subsystems
+        .iter()
+        .find(|s| s.id == PlatformSubsystemId::Platform)
+        .unwrap();
+    assert_eq!(plat_anon.state, SubsystemHealthState::Live);
+    assert_eq!(plat_anon.summary, "Operational");
+
+    // 3. Maintenance override suppresses the runtime problem, and clearing back to auto restores Degraded.
+    let maint_put = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/obs/v1/status/subsystems/repository/maintenance")
+                .header(HEADER_PROXY_SECRET, "edge-secret-rt")
+                .header(HEADER_FORWARDED_USER, "rt-admin")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "state": "in-maintenance" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(maint_put.status(), StatusCode::OK);
+
+    let maint_get = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/obs/v1/status/subsystems")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let maint_snap: SubsystemsStatusResponse =
+        serde_json::from_slice(&maint_get.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(
+        maint_snap.overall_state,
+        SubsystemHealthState::InMaintenance
+    );
+    assert_eq!(maint_snap.degraded_or_offline_count, 0);
+
+    let maint_del = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/obs/v1/status/subsystems/repository/maintenance")
+                .header(HEADER_PROXY_SECRET, "edge-secret-rt")
+                .header(HEADER_FORWARDED_USER, "rt-admin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(maint_del.status(), StatusCode::OK);
+    let restored_dto: SubsystemStatusDto =
+        serde_json::from_slice(&maint_del.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(restored_dto.state, SubsystemHealthState::Degraded);
+    assert_eq!(restored_dto.mode, SubsystemOverrideMode::Auto);
+}

@@ -9,8 +9,13 @@ use std::time::Duration;
 use duckdb::params;
 use serde::{Deserialize, Serialize};
 
-use crate::analytics::causal::CausalProblemCard;
-use crate::analytics::smartscape::{ProblemCard, ProblemsFeedResponse};
+use crate::analytics::causal::{compute_causal_problems_with_exclusions, CausalProblemCard};
+use crate::analytics::exclusions::{is_ci_regression_problem_category, MonitoringExclusions};
+use crate::analytics::smartscape::{
+    evaluate_deterministic_problems_with_exclusions, ProblemCard, ProblemsFeedResponse,
+    DEFAULT_SMARTSCAPE_WINDOW_SECS,
+};
+use crate::error::MuObserveError;
 use crate::ingress::IngressUpstreamDto;
 use crate::server::sanitize::PrivacyRedactor;
 use crate::storage::HotDuckDbStore;
@@ -594,15 +599,95 @@ impl SubsystemStatusRegistry {
     ) -> SubsystemsStatusResponse {
         let now = now_ms.unwrap_or_else(current_epoch_ms);
         let _ = self.tick_expirations(Some(now));
-
         let overrides_copy: HashMap<PlatformSubsystemId, ManualOverrideRecord> =
             self.overrides.read().map(|g| g.clone()).unwrap_or_default();
+        let runtime_problems = self.collect_active_runtime_problems(&overrides_copy);
+        self.snapshot_inner(
+            upstreams,
+            &runtime_problems,
+            &overrides_copy,
+            anonymous_redacted,
+            now,
+        )
+    }
 
+    /// Returns the unified snapshot of all 7 subsystems using explicitly supplied runtime problem
+    /// cards for auto-probe degradation resolution (useful for unit tests and Miri).
+    #[must_use]
+    pub fn snapshot_with_problems(
+        &self,
+        upstreams: &[IngressUpstreamDto],
+        runtime_problems: &[CausalProblemCard],
+        anonymous_redacted: bool,
+        now_ms: Option<i64>,
+    ) -> SubsystemsStatusResponse {
+        let now = now_ms.unwrap_or_else(current_epoch_ms);
+        let _ = self.tick_expirations(Some(now));
+        let overrides_copy: HashMap<PlatformSubsystemId, ManualOverrideRecord> =
+            self.overrides.read().map(|g| g.clone()).unwrap_or_default();
+        self.snapshot_inner(
+            upstreams,
+            runtime_problems,
+            &overrides_copy,
+            anonymous_redacted,
+            now,
+        )
+    }
+
+    fn collect_active_runtime_problems(
+        &self,
+        overrides: &HashMap<PlatformSubsystemId, ManualOverrideRecord>,
+    ) -> Vec<CausalProblemCard> {
+        let Some(ref store) = self.store else {
+            return Vec::new();
+        };
+        let merged =
+            match collect_merged_problem_cards(store, DEFAULT_SMARTSCAPE_WINDOW_SECS, false) {
+                Ok(cards) => cards,
+                Err(_) => return Vec::new(),
+            };
+        let active_maintenance: Vec<(PlatformSubsystemId, SubsystemHealthState)> =
+            PlatformSubsystemId::ALL
+                .iter()
+                .filter_map(|&id| {
+                    overrides
+                        .get(&id)
+                        .filter(|ov| ov.state.is_maintenance())
+                        .map(|ov| (id, ov.state))
+                })
+                .collect();
+        apply_maintenance_policy_to_causal_cards(merged, &active_maintenance).active_problems
+    }
+
+    fn snapshot_inner(
+        &self,
+        upstreams: &[IngressUpstreamDto],
+        runtime_problems: &[CausalProblemCard],
+        overrides_copy: &HashMap<PlatformSubsystemId, ManualOverrideRecord>,
+        anonymous_redacted: bool,
+        now: i64,
+    ) -> SubsystemsStatusResponse {
         let store_healthy = self
             .store
             .as_ref()
             .map(|s| s.lock_conn().is_ok())
             .unwrap_or(true);
+
+        let mut problems_by_subsystem: BTreeMap<PlatformSubsystemId, Vec<&CausalProblemCard>> =
+            BTreeMap::new();
+        for card in runtime_problems {
+            if !is_active_runtime_problem_card(card) {
+                continue;
+            }
+            if let Some(sub_id) = classify_problem_subsystem(
+                &card.impacted_entity,
+                &card.root_cause_service,
+                &card.affected_services,
+                &card.category,
+            ) {
+                problems_by_subsystem.entry(sub_id).or_default().push(card);
+            }
+        }
 
         // Pass 1: resolve direct live probes & manual overrides for non-platform subsystems first.
         let mut dtos_by_id: BTreeMap<PlatformSubsystemId, SubsystemStatusDto> = BTreeMap::new();
@@ -610,21 +695,32 @@ impl SubsystemStatusRegistry {
             if id == PlatformSubsystemId::Platform {
                 continue;
             }
+            let sub_problems = problems_by_subsystem
+                .get(&id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             let dto = self.build_non_platform_dto(
                 id,
                 overrides_copy.get(&id),
                 upstreams,
+                sub_problems,
                 store_healthy,
                 now,
             );
             dtos_by_id.insert(id, dto);
         }
 
-        // Pass 2: resolve `Platform` (either manual override or aggregated platform probe).
+        // Pass 2: resolve `Platform` (manual override or Platform-scoped live probe + problems).
+        let platform_problems = problems_by_subsystem
+            .get(&PlatformSubsystemId::Platform)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let platform_dto = if let Some(ov) = overrides_copy.get(&PlatformSubsystemId::Platform) {
-            Self::dto_from_override(PlatformSubsystemId::Platform, ov, None)
+            let upstream_health = find_matching_upstream(PlatformSubsystemId::Platform, upstreams)
+                .map(|u| u.health_state.clone());
+            Self::dto_from_override(PlatformSubsystemId::Platform, ov, upstream_health)
         } else {
-            self.aggregate_platform_dto(&dtos_by_id, upstreams, now)
+            self.aggregate_platform_dto(&dtos_by_id, upstreams, platform_problems, now)
         };
         dtos_by_id.insert(PlatformSubsystemId::Platform, platform_dto);
 
@@ -694,7 +790,10 @@ impl SubsystemStatusRegistry {
         upstreams: &[IngressUpstreamDto],
         now: i64,
     ) -> SubsystemStatusDto {
-        let snap = self.snapshot(upstreams, false, Some(now));
+        let overrides_copy: HashMap<PlatformSubsystemId, ManualOverrideRecord> =
+            self.overrides.read().map(|g| g.clone()).unwrap_or_default();
+        let runtime_problems = self.collect_active_runtime_problems(&overrides_copy);
+        let snap = self.snapshot_inner(upstreams, &runtime_problems, &overrides_copy, false, now);
         snap.subsystems
             .into_iter()
             .find(|s| s.id == subsystem)
@@ -719,6 +818,7 @@ impl SubsystemStatusRegistry {
         id: PlatformSubsystemId,
         manual: Option<&ManualOverrideRecord>,
         upstreams: &[IngressUpstreamDto],
+        runtime_problems: &[&CausalProblemCard],
         store_healthy: bool,
         now: i64,
     ) -> SubsystemStatusDto {
@@ -729,17 +829,19 @@ impl SubsystemStatusRegistry {
             return Self::dto_from_override(id, ov, upstream_health);
         }
 
-        let (state, summary) = match id {
+        let (base_state, base_summary) = match id {
             PlatformSubsystemId::Observability => {
-                if store_healthy {
-                    (
-                        SubsystemHealthState::Live,
-                        "Hot DuckDB storage and OTEL ingestion pipelines nominal".to_string(),
-                    )
-                } else {
+                if !store_healthy {
                     (
                         SubsystemHealthState::Degraded,
                         "Observability storage lock contention detected".to_string(),
+                    )
+                } else if let Some(up) = matched_upstream {
+                    map_upstream_probe(up)
+                } else {
+                    (
+                        SubsystemHealthState::Live,
+                        "Hot DuckDB storage and OTEL ingestion pipelines nominal".to_string(),
                     )
                 }
             }
@@ -782,6 +884,68 @@ impl SubsystemStatusRegistry {
             }
         };
 
+        let (state, summary) =
+            apply_runtime_problems_to_auto_probe(base_state, base_summary, runtime_problems);
+
+        self.build_auto_probe_dto(
+            id,
+            state,
+            summary,
+            upstream_health,
+            matched_upstream
+                .map(|u| u.last_check_ms)
+                .filter(|&ts| ts > 0)
+                .unwrap_or(now),
+        )
+    }
+
+    fn aggregate_platform_dto(
+        &self,
+        siblings: &BTreeMap<PlatformSubsystemId, SubsystemStatusDto>,
+        upstreams: &[IngressUpstreamDto],
+        platform_problems: &[&CausalProblemCard],
+        now: i64,
+    ) -> SubsystemStatusDto {
+        let matched = find_matching_upstream(PlatformSubsystemId::Platform, upstreams);
+        let upstream_health = matched.map(|u| u.health_state.clone());
+
+        let (base_state, base_summary) = if let Some(up) = matched {
+            map_upstream_probe(up)
+        } else if siblings.values().any(|s| s.maintenance_active) {
+            (
+                SubsystemHealthState::PartialMaintenance,
+                "Platform partially in maintenance across scheduled subsystems".to_string(),
+            )
+        } else {
+            (
+                SubsystemHealthState::Live,
+                "All platform subsystems operational".to_string(),
+            )
+        };
+
+        let (state, summary) =
+            apply_runtime_problems_to_auto_probe(base_state, base_summary, platform_problems);
+
+        self.build_auto_probe_dto(
+            PlatformSubsystemId::Platform,
+            state,
+            summary,
+            upstream_health,
+            matched
+                .map(|u| u.last_check_ms)
+                .filter(|&ts| ts > 0)
+                .unwrap_or(now),
+        )
+    }
+
+    fn build_auto_probe_dto(
+        &self,
+        id: PlatformSubsystemId,
+        state: SubsystemHealthState,
+        summary: String,
+        upstream_health: Option<String>,
+        updated_at_ms: i64,
+    ) -> SubsystemStatusDto {
         SubsystemStatusDto {
             id,
             label: id.display_label().to_string(),
@@ -792,70 +956,7 @@ impl SubsystemStatusRegistry {
             summary: self.redactor.redact_str(&summary),
             source: "live_probe".to_string(),
             upstream_health,
-            updated_at_ms: matched_upstream
-                .map(|u| u.last_check_ms)
-                .filter(|&ts| ts > 0)
-                .unwrap_or(now),
-            expires_at_ms: None,
-            updated_by: None,
-        }
-    }
-
-    fn aggregate_platform_dto(
-        &self,
-        siblings: &BTreeMap<PlatformSubsystemId, SubsystemStatusDto>,
-        upstreams: &[IngressUpstreamDto],
-        now: i64,
-    ) -> SubsystemStatusDto {
-        let matched = find_matching_upstream(PlatformSubsystemId::Platform, upstreams);
-        let upstream_health = matched.map(|u| u.health_state.clone());
-
-        let (state, summary) = if let Some(up) = matched {
-            map_upstream_probe(up)
-        } else {
-            let any_offline = siblings
-                .values()
-                .any(|s| s.state == SubsystemHealthState::Offline);
-            let any_degraded = siblings
-                .values()
-                .any(|s| s.state == SubsystemHealthState::Degraded);
-            let any_maint = siblings.values().any(|s| s.maintenance_active);
-
-            if any_offline {
-                (
-                    SubsystemHealthState::Degraded,
-                    "Platform control plane degraded: one or more subsystems offline".to_string(),
-                )
-            } else if any_degraded {
-                (
-                    SubsystemHealthState::Degraded,
-                    "Platform control plane degraded: upstream probe latency/errors elevated"
-                        .to_string(),
-                )
-            } else if any_maint {
-                (
-                    SubsystemHealthState::PartialMaintenance,
-                    "Platform partially in maintenance across scheduled subsystems".to_string(),
-                )
-            } else {
-                (
-                    SubsystemHealthState::Live,
-                    "All platform subsystems operational".to_string(),
-                )
-            }
-        };
-
-        SubsystemStatusDto {
-            id: PlatformSubsystemId::Platform,
-            label: PlatformSubsystemId::Platform.display_label().to_string(),
-            state,
-            mode: SubsystemOverrideMode::Auto,
-            mode_label: SubsystemOverrideMode::Auto.label().to_string(),
-            maintenance_active: state.is_maintenance(),
-            summary: self.redactor.redact_str(&summary),
-            source: "live_probe".to_string(),
-            upstream_health,
-            updated_at_ms: now,
+            updated_at_ms,
             expires_at_ms: None,
             updated_by: None,
         }
@@ -990,7 +1091,9 @@ pub fn classify_service_subsystem(service_name: &str) -> Option<PlatformSubsyste
         || lower.contains("mu-conde")
         || lower.contains("mu-cd")
         || lower.contains("mucd")
-        || lower.contains("deploy-agent")
+        || (!lower.contains("mu-deploy")
+            && !lower.contains("mudeploy")
+            && lower.contains("deploy-agent"))
     {
         return Some(PlatformSubsystemId::Cd);
     }
@@ -998,6 +1101,8 @@ pub fn classify_service_subsystem(service_name: &str) -> Option<PlatformSubsyste
         || lower == "ab-deploy"
         || lower.contains("canary")
         || lower.contains("abdeploy")
+        || lower.contains("mu-deploy")
+        || lower.contains("mudeploy")
     {
         return Some(PlatformSubsystemId::AbDeploy);
     }
@@ -1195,13 +1300,151 @@ pub fn apply_maintenance_policy_to_deterministic_feed(
     feed
 }
 
+pub(crate) fn collect_merged_problem_cards(
+    store: &HotDuckDbStore,
+    window_secs: u64,
+    include_error_tests: bool,
+) -> Result<Vec<CausalProblemCard>, MuObserveError> {
+    let exclusions = MonitoringExclusions::resolve(store);
+    let causal_problems =
+        compute_causal_problems_with_exclusions(store, window_secs, None, &exclusions)?;
+
+    let deterministic_feed =
+        evaluate_deterministic_problems_with_exclusions(store, window_secs, None, &exclusions).ok();
+    let mut all_problems = causal_problems;
+    if let Some(feed) = deterministic_feed {
+        for dp in feed.problems {
+            let is_bench = dp.category.eq_ignore_ascii_case("benchmark_regression")
+                || dp.problem_id.starts_with("PROB-BENCH-");
+            let is_test_problem = dp.problem_id.starts_with("PROB-TEST-")
+                || dp.category.eq_ignore_ascii_case("test_flakiness");
+            if is_bench
+                || (is_test_problem
+                    && (!include_error_tests || dp.severity.eq_ignore_ascii_case("warning")))
+            {
+                continue;
+            }
+            let already_present = if is_test_problem {
+                all_problems.iter().any(|cp| cp.problem_id == dp.problem_id)
+            } else {
+                all_problems
+                    .iter()
+                    .any(|cp| cp.impacted_entity == dp.impacted_entity)
+            };
+            if !already_present {
+                all_problems.push(CausalProblemCard {
+                    problem_id: dp.problem_id,
+                    title: dp.title,
+                    severity: dp.severity,
+                    status: dp.status,
+                    category: dp.category,
+                    impacted_entity: dp.impacted_entity.clone(),
+                    slo_metric: dp.slo_metric,
+                    root_cause_service: dp.impacted_entity.clone(),
+                    root_cause_trace_id: dp.root_cause_trace_id,
+                    root_cause_span_id: None,
+                    causal_chain: Vec::new(),
+                    confidence_score: 0.60,
+                    root_cause_error_message: None,
+                    artifact_digest: dp.artifact_digest,
+                    detected_at_ms: dp.detected_at_ms,
+                    summary: dp.summary,
+                    burn_rate_bp: 100,
+                    affected_services: vec![dp.impacted_entity],
+                    ai_diagnosis: None,
+                    maintenance_suppressed: None,
+                    maintenance_subsystem: None,
+                    maintenance_state: None,
+                });
+            }
+        }
+    }
+    Ok(all_problems)
+}
+
+fn is_active_runtime_problem_card(card: &CausalProblemCard) -> bool {
+    if card.maintenance_suppressed == Some(true) {
+        return false;
+    }
+    let status_upper = card.status.trim().to_ascii_uppercase();
+    if matches!(
+        status_upper.as_str(),
+        "RESOLVED" | "CLOSED" | "SUPPRESSED_MAINTENANCE"
+    ) {
+        return false;
+    }
+    if is_ci_regression_problem_category(&card.category) {
+        return false;
+    }
+    let pid_upper = card.problem_id.trim().to_ascii_uppercase();
+    !pid_upper.starts_with("PROB-TEST-") && !pid_upper.starts_with("PROB-BENCH-")
+}
+
+fn problem_severity_rank(severity: &str) -> u8 {
+    match severity.trim().to_ascii_lowercase().as_str() {
+        "critical" | "fatal" => 3,
+        "error" | "high" => 2,
+        "warning" | "warn" => 1,
+        _ => 0,
+    }
+}
+
+fn format_runtime_problem_summary(cards: &[&CausalProblemCard]) -> String {
+    let Some(primary) = cards.iter().copied().max_by(|a, b| {
+        problem_severity_rank(&a.severity)
+            .cmp(&problem_severity_rank(&b.severity))
+            .then_with(|| a.confidence_score.total_cmp(&b.confidence_score))
+            .then_with(|| b.problem_id.cmp(&a.problem_id))
+    }) else {
+        return "Active runtime degradation detected".to_string();
+    };
+    let detail = if primary.summary.trim().is_empty() {
+        primary.title.trim()
+    } else {
+        primary.summary.trim()
+    };
+    if cards.len() == 1 {
+        format!(
+            "Active runtime degradation ({}): {}",
+            primary.problem_id, detail
+        )
+    } else {
+        format!(
+            "{} active runtime degradations (primary {}: {})",
+            cards.len(),
+            primary.problem_id,
+            detail
+        )
+    }
+}
+
+fn apply_runtime_problems_to_auto_probe(
+    base_state: SubsystemHealthState,
+    base_summary: String,
+    runtime_problems: &[&CausalProblemCard],
+) -> (SubsystemHealthState, String) {
+    if runtime_problems.is_empty()
+        || matches!(
+            base_state,
+            SubsystemHealthState::Offline | SubsystemHealthState::Degraded
+        )
+    {
+        return (base_state, base_summary);
+    }
+    (
+        SubsystemHealthState::Degraded,
+        format_runtime_problem_summary(runtime_problems),
+    )
+}
+
 fn find_matching_upstream(
     id: PlatformSubsystemId,
     upstreams: &[IngressUpstreamDto],
 ) -> Option<&IngressUpstreamDto> {
     upstreams
         .iter()
-        .find(|u| classify_service_subsystem(&u.service_name) == Some(id))
+        .filter(|u| classify_service_subsystem(&u.service_name) == Some(id))
+        .max_by_key(|u| map_upstream_probe(u).0.severity_rank())
 }
 
 fn map_upstream_probe(up: &IngressUpstreamDto) -> (SubsystemHealthState, String) {
@@ -1392,13 +1635,19 @@ mod tests {
         assert_eq!(mr.upstream_health, None);
     }
 
-    #[test]
-    fn test_causal_problem_suppression_in_maintenance_vs_partial_tag() {
-        let make_card = |id: &str, svc: &str, cat: &str| CausalProblemCard {
+    fn make_test_problem(
+        id: &str,
+        svc: &str,
+        cat: &str,
+        status: &str,
+        summary: &str,
+        suppressed: Option<bool>,
+    ) -> CausalProblemCard {
+        CausalProblemCard {
             problem_id: id.into(),
             title: id.into(),
             severity: "critical".into(),
-            status: "OPEN".into(),
+            status: status.into(),
             category: cat.into(),
             impacted_entity: svc.into(),
             slo_metric: "error_rate_pct=25.00%".into(),
@@ -1410,19 +1659,36 @@ mod tests {
             root_cause_error_message: None,
             artifact_digest: None,
             detected_at_ms: 1_700_000_000_000,
-            summary: "test".into(),
+            summary: summary.into(),
             burn_rate_bp: 200,
             affected_services: vec![svc.into()],
             ai_diagnosis: None,
-            maintenance_suppressed: None,
+            maintenance_suppressed: suppressed,
             maintenance_subsystem: None,
             maintenance_state: None,
-        };
+        }
+    }
 
+    #[test]
+    fn test_causal_problem_suppression_in_maintenance_vs_partial_tag() {
         let cards = vec![
-            make_card("P1", "actionrunner-controller", "error_rate_spike"),
-            make_card("P2", "muregist", "latency_regression"),
-            make_card("P3", "muconde-controller", "error_rate_spike"),
+            make_test_problem(
+                "P1",
+                "actionrunner-controller",
+                "error_rate_spike",
+                "OPEN",
+                "test",
+                None,
+            ),
+            make_test_problem("P2", "muregist", "latency_regression", "OPEN", "test", None),
+            make_test_problem(
+                "P3",
+                "muconde-controller",
+                "error_rate_spike",
+                "OPEN",
+                "test",
+                None,
+            ),
         ];
 
         let outcome = apply_maintenance_policy_to_causal_cards(
@@ -1483,6 +1749,12 @@ mod tests {
             ("mu-ci-worker", PlatformSubsystemId::Ci),
             ("mu-cd-controller", PlatformSubsystemId::Cd),
             ("mu-cd-agent", PlatformSubsystemId::Cd),
+            ("mu-deploy", PlatformSubsystemId::AbDeploy),
+            ("mudeploy", PlatformSubsystemId::AbDeploy),
+            ("mu-deploy-controller", PlatformSubsystemId::AbDeploy),
+            ("mu-deploy-agent", PlatformSubsystemId::AbDeploy),
+            ("mu-console", PlatformSubsystemId::Platform),
+            ("mu-auth", PlatformSubsystemId::Platform),
             ("jero-manager", PlatformSubsystemId::ModelRunner),
             ("jero-engine", PlatformSubsystemId::ModelRunner),
             ("jero-kv-cache", PlatformSubsystemId::ModelRunner),
@@ -1538,6 +1810,175 @@ mod tests {
                 "benchmark_regression"
             ),
             Some(PlatformSubsystemId::Ci)
+        );
+    }
+
+    #[test]
+    fn test_runtime_problem_transitions_owning_subsystem_and_scopes_platform() {
+        let reg = SubsystemStatusRegistry::in_memory();
+        let ups = sample_upstreams();
+        let now = 1_700_000_000_000i64;
+
+        let cards = vec![make_test_problem(
+            "PROB-CAUSAL-mu-registry-mu-registry",
+            "mu-registry",
+            "error_rate_spike",
+            "OPEN",
+            "Registry failed on 10.20.30.40 Authorization: Bearer sk-secret-123",
+            None,
+        )];
+
+        // Authenticated caller sees Degraded on Repository with redacted problem summary,
+        // while Observability and Platform remain Live.
+        let auth_snap = reg.snapshot_with_problems(&ups, &cards, false, Some(now));
+        assert_eq!(auth_snap.overall_state, SubsystemHealthState::Degraded);
+        assert_eq!(auth_snap.degraded_or_offline_count, 1);
+
+        let find_sub = |snap: &SubsystemsStatusResponse, id: PlatformSubsystemId| {
+            snap.subsystems.iter().find(|s| s.id == id).unwrap().clone()
+        };
+
+        let repo_auth = find_sub(&auth_snap, PlatformSubsystemId::Repository);
+        assert_eq!(repo_auth.state, SubsystemHealthState::Degraded);
+        assert_eq!(repo_auth.mode, SubsystemOverrideMode::Auto);
+        assert_eq!(repo_auth.upstream_health.as_deref(), Some("HEALTHY"));
+        assert!(repo_auth
+            .summary
+            .contains("PROB-CAUSAL-mu-registry-mu-registry"));
+        assert!(!repo_auth.summary.contains("10.20.30.40"));
+        assert!(!repo_auth.summary.contains("sk-secret-123"));
+
+        let obs_auth = find_sub(&auth_snap, PlatformSubsystemId::Observability);
+        assert_eq!(obs_auth.state, SubsystemHealthState::Live);
+        let plat_auth = find_sub(&auth_snap, PlatformSubsystemId::Platform);
+        assert_eq!(plat_auth.state, SubsystemHealthState::Live);
+
+        // Anonymous-redacted caller sees generic Degraded summary & stripped upstream/actor metadata
+        let anon_snap = reg.snapshot_with_problems(&ups, &cards, true, Some(now));
+        assert_eq!(anon_snap.overall_state, SubsystemHealthState::Degraded);
+        assert_eq!(anon_snap.degraded_or_offline_count, 1);
+
+        let repo_anon = find_sub(&anon_snap, PlatformSubsystemId::Repository);
+        assert_eq!(repo_anon.state, SubsystemHealthState::Degraded);
+        assert_eq!(repo_anon.summary, "Degraded operation");
+        assert_eq!(repo_anon.upstream_health, None);
+        assert_eq!(repo_anon.updated_by, None);
+
+        let obs_anon = find_sub(&anon_snap, PlatformSubsystemId::Observability);
+        assert_eq!(obs_anon.state, SubsystemHealthState::Live);
+        assert_eq!(obs_anon.summary, "Operational");
+
+        let plat_anon = find_sub(&anon_snap, PlatformSubsystemId::Platform);
+        assert_eq!(plat_anon.state, SubsystemHealthState::Live);
+        assert_eq!(plat_anon.summary, "Operational");
+    }
+
+    #[test]
+    fn test_runtime_problem_exclusions_and_platform_vs_observability_scoping() {
+        let reg = SubsystemStatusRegistry::in_memory();
+        let ups = sample_upstreams();
+        let now = 1_700_000_000_000i64;
+
+        // Excluded CI inner-step cards, resolved cards, and maintenance-suppressed cards must NOT degrade
+        let ignored_cards = vec![
+            make_test_problem(
+                "PROB-TEST-mu-registry-unit",
+                "mu-registry",
+                "test_flakiness",
+                "OPEN",
+                "unit test flaky",
+                None,
+            ),
+            make_test_problem(
+                "PROB-BENCH-k3-core-gemm",
+                "lma1980/k3-core",
+                "benchmark_regression",
+                "OPEN",
+                "bench delta",
+                None,
+            ),
+            make_test_problem(
+                "PROB-CAUSAL-mu-registry-mu-registry",
+                "mu-registry",
+                "error_rate_spike",
+                "RESOLVED",
+                "already resolved",
+                None,
+            ),
+            make_test_problem(
+                "PROB-CAUSAL-muconde-controller-muconde-controller",
+                "muconde-controller",
+                "error_rate_spike",
+                "SUPPRESSED_MAINTENANCE",
+                "suppressed by maintenance",
+                Some(true),
+            ),
+        ];
+        let clean_snap = reg.snapshot_with_problems(&ups, &ignored_cards, false, Some(now));
+        assert_eq!(clean_snap.overall_state, SubsystemHealthState::Live);
+        assert_eq!(clean_snap.degraded_or_offline_count, 0);
+
+        // Platform-attributed problem (`heartbeat_staleness`) transitions Platform -> Degraded
+        // without degrading Observability or other siblings
+        let plat_cards = vec![make_test_problem(
+            "PROB-HEARTBEAT-node-a",
+            "node-a",
+            "heartbeat_staleness",
+            "OPEN",
+            "Host node-a heartbeat lag 420s",
+            None,
+        )];
+        let plat_snap = reg.snapshot_with_problems(&ups, &plat_cards, false, Some(now));
+        assert_eq!(plat_snap.overall_state, SubsystemHealthState::Degraded);
+        assert_eq!(plat_snap.degraded_or_offline_count, 1);
+        assert_eq!(
+            plat_snap
+                .subsystems
+                .iter()
+                .find(|s| s.id == PlatformSubsystemId::Platform)
+                .unwrap()
+                .state,
+            SubsystemHealthState::Degraded
+        );
+        assert_eq!(
+            plat_snap
+                .subsystems
+                .iter()
+                .find(|s| s.id == PlatformSubsystemId::Observability)
+                .unwrap()
+                .state,
+            SubsystemHealthState::Live
+        );
+
+        // Observability-attributed problem transitions Observability -> Degraded without degrading Platform
+        let obs_cards = vec![make_test_problem(
+            "PROB-CAUSAL-mu-observable-hub-mu-observable-hub",
+            "mu-observable-hub",
+            "error_rate_spike",
+            "OPEN",
+            "OTEL ingest write timeout",
+            None,
+        )];
+        let obs_snap = reg.snapshot_with_problems(&ups, &obs_cards, false, Some(now));
+        assert_eq!(obs_snap.overall_state, SubsystemHealthState::Degraded);
+        assert_eq!(obs_snap.degraded_or_offline_count, 1);
+        assert_eq!(
+            obs_snap
+                .subsystems
+                .iter()
+                .find(|s| s.id == PlatformSubsystemId::Observability)
+                .unwrap()
+                .state,
+            SubsystemHealthState::Degraded
+        );
+        assert_eq!(
+            obs_snap
+                .subsystems
+                .iter()
+                .find(|s| s.id == PlatformSubsystemId::Platform)
+                .unwrap()
+                .state,
+            SubsystemHealthState::Live
         );
     }
 }
