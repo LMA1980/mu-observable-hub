@@ -17,15 +17,11 @@ use duckdb::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::analytics::causal::compute_causal_problems_with_exclusions;
 use crate::analytics::exclusions::{MonitoringExclusions, MonitoringExclusionsUpdateRequest};
 use crate::analytics::purepath::{
     compute_purepath_waterfall, list_trace_summaries, TraceListFilter, TraceListQuery,
 };
-use crate::analytics::smartscape::{
-    compute_smartscape_topology, evaluate_deterministic_problems_with_exclusions,
-    DEFAULT_SMARTSCAPE_WINDOW_SECS,
-};
+use crate::analytics::smartscape::{compute_smartscape_topology, DEFAULT_SMARTSCAPE_WINDOW_SECS};
 use crate::error::MuObserveError;
 use crate::ingress::{IngressEngine, UpstreamHealthChecker};
 use crate::server::auth::{
@@ -34,9 +30,9 @@ use crate::server::auth::{
 };
 use crate::server::sanitize::PrivacyRedactor;
 use crate::server::subsystem_status::{
-    apply_maintenance_policy_to_causal_cards, CausalMaintenanceFilterOutcome, MaintenanceCommand,
-    PlatformSubsystemId, SubsystemMaintenanceRequest, SubsystemStatusChangedEvent,
-    SubsystemStatusRegistry,
+    apply_maintenance_policy_to_causal_cards, collect_merged_problem_cards,
+    CausalMaintenanceFilterOutcome, MaintenanceCommand, PlatformSubsystemId,
+    SubsystemMaintenanceRequest, SubsystemStatusChangedEvent, SubsystemStatusRegistry,
 };
 use crate::storage::hot_duckdb::{
     append_log_cursor_clause, build_log_token_search_clause, format_log_cursor, map_v_logs_row,
@@ -572,59 +568,7 @@ async fn collect_causal_problem_cards(
     subsystems: &SubsystemStatusRegistry,
     window_secs: u64,
 ) -> Result<CausalMaintenanceFilterOutcome, MuObserveError> {
-    let exclusions = MonitoringExclusions::resolve(store);
-    let causal_problems =
-        compute_causal_problems_with_exclusions(store, window_secs, None, &exclusions)?;
-
-    let deterministic_feed =
-        evaluate_deterministic_problems_with_exclusions(store, window_secs, None, &exclusions).ok();
-    let mut all_problems = causal_problems;
-    if let Some(feed) = deterministic_feed {
-        for dp in feed.problems {
-            if dp.category.eq_ignore_ascii_case("benchmark_regression")
-                || dp.problem_id.starts_with("PROB-BENCH-")
-                || (dp.problem_id.starts_with("PROB-TEST-")
-                    && dp.severity.eq_ignore_ascii_case("warning"))
-            {
-                continue;
-            }
-            let is_test_problem = dp.problem_id.starts_with("PROB-TEST-")
-                || dp.category.eq_ignore_ascii_case("test_flakiness");
-            let already_present = if is_test_problem {
-                all_problems.iter().any(|cp| cp.problem_id == dp.problem_id)
-            } else {
-                all_problems
-                    .iter()
-                    .any(|cp| cp.impacted_entity == dp.impacted_entity)
-            };
-            if !already_present {
-                all_problems.push(crate::analytics::causal::CausalProblemCard {
-                    problem_id: dp.problem_id,
-                    title: dp.title,
-                    severity: dp.severity,
-                    status: dp.status,
-                    category: dp.category,
-                    impacted_entity: dp.impacted_entity.clone(),
-                    slo_metric: dp.slo_metric,
-                    root_cause_service: dp.impacted_entity.clone(),
-                    root_cause_trace_id: dp.root_cause_trace_id,
-                    root_cause_span_id: None,
-                    causal_chain: Vec::new(),
-                    confidence_score: 0.60,
-                    root_cause_error_message: None,
-                    artifact_digest: dp.artifact_digest,
-                    detected_at_ms: dp.detected_at_ms,
-                    summary: dp.summary,
-                    burn_rate_bp: 100,
-                    affected_services: vec![dp.impacted_entity],
-                    ai_diagnosis: None,
-                    maintenance_suppressed: None,
-                    maintenance_subsystem: None,
-                    maintenance_state: None,
-                });
-            }
-        }
-    }
+    let mut all_problems = collect_merged_problem_cards(store, window_secs, true)?;
 
     // Asynchronously synthesize AI diagnosis across all problems concurrently
     let synthesis_futures = all_problems.iter().map(|p| {
