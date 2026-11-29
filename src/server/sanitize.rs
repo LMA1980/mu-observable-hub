@@ -1,43 +1,110 @@
 use serde_json::{Map, Value};
 
+/// Controls whether [`PrivacyRedactor`] applies full privacy masking or credential-only scrubbing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RedactionMode {
+    /// Applies full 3-stage privacy redaction: hostname aliasing, IPv4 anonymization,
+    /// secret/token scrubbing, and host path scrubbing (`<path-redacted>`).
+    #[default]
+    FullRedaction,
+    /// Applies unconditional secret/token scrubbing (`Bearer ...`, PATs, API keys, key-value
+    /// secrets) while preserving raw non-secret filesystem paths, URIs, hostnames, and IPv4
+    /// literals for sessions holding `obs:unredacted.read` / `system:unredacted.read`.
+    SecretsOnly,
+}
+
 /// Deterministic 3-stage privacy redaction and partial-masking engine (`M6.1`, issues `#22`–`#28`)
 /// applied across all public read-only observability APIs (`/api/v1/*`, `/api/v1/console/*`,
 /// and `/api/observe/*`).
 #[derive(Debug, Clone, Default)]
-pub struct PrivacyRedactor;
+pub struct PrivacyRedactor {
+    mode: RedactionMode,
+}
 
 impl PrivacyRedactor {
-    /// Creates a new [`PrivacyRedactor`].
+    /// Creates a new [`PrivacyRedactor`] in [`RedactionMode::FullRedaction`] mode.
     #[must_use]
     pub const fn new() -> Self {
-        Self
+        Self {
+            mode: RedactionMode::FullRedaction,
+        }
     }
 
-    /// Executes the deterministic 3-stage privacy redaction pipeline on an arbitrary string:
-    /// 1. **Stage 1 (Hostname & Domain Aliasing)**: Maps internal lab hostnames
-    ///    (`node-a.example.invalid`, `node-b.example.invalid`, `worker-riscv64.example.invalid`).
-    /// 2. **Stage 2 (IPv4 RFC 5737 Anonymization)**: Maps private RFC 1918, loopback, and
-    ///    link-local IPv4 addresses (`10.x.y.z`, `172.16-31.x.y`, `127.x.y.z`)
-    ///    deterministically into `192.0.2.x` (`TEST-NET-1`).
-    /// 3. **Stage 3 (Secret, Token & Host Path Scrubbing)**: Scrubs `Bearer ...`, `ghp_...`,
-    ///    `github_pat_...`, `glpat-...`, API keys, and host paths (`/var/lib/...`, `/etc/...`,
-    ///    `/Users/...`, `/home/...`) to `[REDACTED]` / `<path-redacted>`.
+    /// Creates a [`PrivacyRedactor`] with an explicit [`RedactionMode`].
     #[must_use]
-    pub fn redact_str(&self, input: &str) -> String {
+    pub const fn with_mode(mode: RedactionMode) -> Self {
+        Self { mode }
+    }
+
+    /// Creates a [`PrivacyRedactor`] scoped to the caller's `obs:unredacted.read` grant:
+    /// `true` selects [`RedactionMode::SecretsOnly`]; `false` selects [`RedactionMode::FullRedaction`].
+    #[must_use]
+    pub const fn for_unredacted_read(unredacted_read: bool) -> Self {
+        if unredacted_read {
+            Self::with_mode(RedactionMode::SecretsOnly)
+        } else {
+            Self::new()
+        }
+    }
+
+    /// Returns the configured [`RedactionMode`].
+    #[must_use]
+    pub const fn mode(&self) -> RedactionMode {
+        self.mode
+    }
+
+    /// Unconditionally scrubs credential tokens, Bearer headers, PATs, and key-value secrets.
+    #[must_use]
+    pub fn scrub_secrets_only(&self, input: &str) -> String {
+        scrub_secrets_and_tokens(input)
+    }
+
+    /// Applies conditional privacy masking (internal hostname aliasing, RFC 5737 IPv4 masking,
+    /// and host path scrubbing) without secret scrubbing.
+    #[must_use]
+    pub fn mask_privacy(&self, input: &str) -> String {
         let stage1 = alias_internal_hostnames(input);
         let stage2 = anonymize_ipv4_rfc5737(&stage1);
-        let stage3_secrets = scrub_secrets_and_tokens(&stage2);
-        scrub_host_paths(&stage3_secrets)
+        scrub_host_paths(&stage2)
+    }
+
+    /// Executes the configured redaction pipeline on an arbitrary string:
+    /// - In [`RedactionMode::FullRedaction`]:
+    ///   1. **Stage 1 (Hostname & Domain Aliasing)**: Maps internal lab hostnames
+    ///      (`node-a.example.invalid`, `node-b.example.invalid`, `worker-riscv64.example.invalid`).
+    ///   2. **Stage 2 (IPv4 RFC 5737 Anonymization)**: Maps private RFC 1918, loopback, and
+    ///      link-local IPv4 addresses (`10.x.y.z`, `172.16-31.x.y`, `127.x.y.z`)
+    ///      deterministically into `192.0.2.x` (`TEST-NET-1`).
+    ///   3. **Stage 3 (Secret, Token & Host Path Scrubbing)**: Scrubs `Bearer ...`, `ghp_...`,
+    ///      `github_pat_...`, `glpat-...`, API keys, and host paths (`/var/lib/...`, `/etc/...`,
+    ///      `/Users/...`, `/home/...`) to `[REDACTED]` / `<path-redacted>`.
+    /// - In [`RedactionMode::SecretsOnly`]: runs unconditional secret/credential scrubbing only,
+    ///   preserving raw non-secret paths, URIs, hostnames, and IPv4 addresses.
+    #[must_use]
+    pub fn redact_str(&self, input: &str) -> String {
+        match self.mode {
+            RedactionMode::FullRedaction => {
+                let stage3_secrets = self.scrub_secrets_only(input);
+                self.mask_privacy(&stage3_secrets)
+            }
+            RedactionMode::SecretsOnly => self.scrub_secrets_only(input),
+        }
     }
 
     /// Normalizes and aliases a host or node identifier (`node-a.example.invalid` -> `node-a`,
-    /// `worker-riscv64.example.invalid` -> `worker-riscv64`, `node-b.example.invalid` -> `node-b`).
+    /// `worker-riscv64.example.invalid` -> `worker-riscv64`, `node-b.example.invalid` -> `node-b`)
+    /// in [`RedactionMode::FullRedaction`], or scrubs secrets only in [`RedactionMode::SecretsOnly`].
     #[must_use]
     pub fn redact_host(&self, host: &str) -> String {
-        let aliased = alias_internal_hostnames(host);
-        let short = fqdn_to_shortname(&aliased);
-        let stage2 = anonymize_ipv4_rfc5737(&short);
-        scrub_host_paths(&scrub_secrets_and_tokens(&stage2))
+        match self.mode {
+            RedactionMode::FullRedaction => {
+                let aliased = alias_internal_hostnames(host);
+                let short = fqdn_to_shortname(&aliased);
+                let stage2 = anonymize_ipv4_rfc5737(&short);
+                scrub_host_paths(&scrub_secrets_and_tokens(&stage2))
+            }
+            RedactionMode::SecretsOnly => self.scrub_secrets_only(host),
+        }
     }
 
     /// Parses an OpenTelemetry `attributes_json` string and recursively scrubs all keys and
@@ -1108,5 +1175,40 @@ mod tests {
                 "expected oracle guard to allow '{allowed}'"
             );
         }
+    }
+
+    #[test]
+    fn test_secrets_only_mode_scrubs_credentials_but_preserves_paths_and_ips() {
+        let _guard = init_test_aliases();
+        let raw = "cargo build failed at /Users/builder/workspace/src/main.rs:42 on 10.20.30.40 (host test-host-alpha.corp.internal) uri=/var/lib/mu-ci/work/crate/Cargo.toml Authorization: Bearer secret-jwt-xyz token=ghp_abc123";
+
+        let full = PrivacyRedactor::for_unredacted_read(false);
+        let masked = full.redact_str(raw);
+        assert!(masked.contains("<path-redacted>"));
+        assert!(!masked.contains("/Users/builder/workspace/src/main.rs"));
+        assert!(!masked.contains("/var/lib/mu-ci/work/crate/Cargo.toml"));
+        assert!(!masked.contains("10.20.30.40"));
+        assert!(!masked.contains("test-host-alpha"));
+        assert!(!masked.contains("secret-jwt-xyz"));
+        assert!(!masked.contains("ghp_abc123"));
+
+        let unredacted = PrivacyRedactor::for_unredacted_read(true);
+        let kept = unredacted.redact_str(raw);
+        assert!(kept.contains("/Users/builder/workspace/src/main.rs:42"));
+        assert!(kept.contains("/var/lib/mu-ci/work/crate/Cargo.toml"));
+        assert!(kept.contains("10.20.30.40"));
+        assert!(kept.contains("test-host-alpha.corp.internal"));
+        assert!(!kept.contains("secret-jwt-xyz"));
+        assert!(!kept.contains("ghp_abc123"));
+        assert!(kept.contains("[REDACTED]"));
+        assert!(kept.contains("token=[REDACTED]"));
+
+        // Attributes JSON in SecretsOnly mode still redacts sensitive keys while preserving paths
+        let attrs = unredacted.redact_attributes_json(
+            r#"{"file":"/Users/builder/src/lib.rs","api_key":"topsecret","host.name":"test-host-alpha.corp.internal"}"#,
+        );
+        assert_eq!(attrs["file"], json!("/Users/builder/src/lib.rs"));
+        assert_eq!(attrs["api_key"], json!("[REDACTED]"));
+        assert_eq!(attrs["host.name"], json!("test-host-alpha.corp.internal"));
     }
 }

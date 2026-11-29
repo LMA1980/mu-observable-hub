@@ -1394,7 +1394,7 @@ impl HotDuckDbStore {
 
     /// Searches logs using an `O(query_terms)` parameterized SQL predicate across `v_logs`
     /// and `log_inverted_index` with keyset cursor pagination (`before`), returning
-    /// `(rows, has_more, total_matched)`.
+    /// `(rows, has_more, total_matched)` using full privacy redaction.
     #[allow(clippy::too_many_arguments)]
     pub fn search_logs_by_token_paginated(
         &self,
@@ -1408,12 +1408,42 @@ impl HotDuckDbStore {
         before: Option<LogPageCursor>,
         limit: usize,
     ) -> Result<(Vec<SanitizedLogRecord>, bool, u64), StorageError> {
+        let redactor = PrivacyRedactor::new();
+        self.search_logs_by_token_paginated_with_redactor(
+            token_query,
+            sev_range,
+            service_filter,
+            trace_id_filter,
+            job_id,
+            from_ns,
+            to_ns,
+            before,
+            limit,
+            &redactor,
+        )
+    }
+
+    /// Searches logs using an `O(query_terms)` parameterized SQL predicate across `v_logs`
+    /// and `log_inverted_index` with keyset cursor pagination (`before`) and explicit [`PrivacyRedactor`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_logs_by_token_paginated_with_redactor(
+        &self,
+        token_query: &str,
+        sev_range: Option<(i32, i32, &str)>,
+        service_filter: Option<&str>,
+        trace_id_filter: Option<&str>,
+        job_id: Option<&str>,
+        from_ns: Option<i64>,
+        to_ns: Option<i64>,
+        before: Option<LogPageCursor>,
+        limit: usize,
+        redactor: &PrivacyRedactor,
+    ) -> Result<(Vec<SanitizedLogRecord>, bool, u64), StorageError> {
         if limit == 0 {
             return Ok((Vec::new(), false, 0));
         }
 
         let bounded_limit = limit.clamp(1, 1000);
-        let redactor = PrivacyRedactor::new();
         let conn = self.lock_conn()?;
 
         let mut next_param_idx = 9usize;
@@ -1484,7 +1514,7 @@ impl HotDuckDbStore {
         param_refs.push(&lim);
 
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(&param_refs[..], |r| map_v_logs_row(r, &redactor))?;
+        let rows = stmt.query_map(&param_refs[..], |r| map_v_logs_row(r, redactor))?;
 
         let mut out = Vec::with_capacity(bounded_limit + 1);
         for r in rows {
@@ -1503,11 +1533,20 @@ impl HotDuckDbStore {
     ///
     /// Returns `Ok(Some(reconstructed))` when at least one line exists, or `Ok(None)` when none exist.
     pub fn query_sanitized_job_log(&self, job_id: &str) -> Result<Option<String>, StorageError> {
+        let redactor = PrivacyRedactor::new();
+        self.query_sanitized_job_log_with_redactor(job_id, &redactor)
+    }
+
+    /// Reconstructs the full execution log for `job_id` line-by-line from `v_logs` using `redactor`.
+    pub fn query_sanitized_job_log_with_redactor(
+        &self,
+        job_id: &str,
+        redactor: &PrivacyRedactor,
+    ) -> Result<Option<String>, StorageError> {
         let trimmed_job = job_id.trim();
         if trimmed_job.is_empty() {
             return Ok(None);
         }
-        let redactor = PrivacyRedactor::new();
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
             r#"
