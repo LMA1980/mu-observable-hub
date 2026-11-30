@@ -5,8 +5,9 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use mu_ci_isolation::{
-    EffectiveSandboxPolicy, IsolationBackend, KernelSandbox, NetworkEgressMode, SandboxBackendKind,
-    SandboxExecutionPlan,
+    apply_daemon_self_sandbox, detect_host_mac_posture, DaemonSandboxReport, DaemonSandboxSpec,
+    EffectiveSandboxPolicy, IsolationBackend, KernelSandbox, LandlockRuleBuilder,
+    NetworkEgressMode, SandboxBackendKind, SandboxExecutionPlan,
 };
 use mu_observable_ipc::{
     create_fory_registry, decode_benchmark_run_batch, decode_log_batch, decode_metric_batch,
@@ -330,11 +331,150 @@ pub fn build_sandbox_execution_plan(
         max_cpu_cores: 4,
         cpu_affinity_mask: None,
         require_set_ai_thread: false,
+        bind_tcp_ports: Vec::new(),
+        connect_tcp_ports: Vec::new(),
+        selinux_exec_context: None,
+        strict_write_paths: false,
     };
     sandbox.validate_host_support(&policy)?;
     let argv = vec![OsString::from("/usr/local/bin/mu-observable-hub")];
     let plan = sandbox.build_execution_plan(&policy, &argv)?;
     Ok(plan)
+}
+
+/// Startup self-confinement configuration for `mu-observable-hub` in `--serve` mode.
+#[derive(Debug, Clone)]
+pub struct HubSandboxConfig {
+    pub db_path: std::path::PathBuf,
+    pub parquet_root: std::path::PathBuf,
+    pub tls_dirs: Vec<std::path::PathBuf>,
+    pub memlock_limit_kb: u64,
+    pub enforce_landlock_on_linux: bool,
+}
+
+impl Default for HubSandboxConfig {
+    fn default() -> Self {
+        Self {
+            db_path: std::path::PathBuf::from(crate::config::CANONICAL_DB_PATHS[0]),
+            parquet_root: std::path::PathBuf::from(crate::config::CANONICAL_PARQUET_ROOT),
+            tls_dirs: vec![
+                std::path::PathBuf::from("/etc/mu-observable-hub/tls"),
+                std::path::PathBuf::from("/etc/muobserve/tls"),
+            ],
+            memlock_limit_kb: 65_536,
+            enforce_landlock_on_linux: true,
+        }
+    }
+}
+
+fn normalize_absolute_path(path: &Path) -> std::path::PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        std::path::PathBuf::from("/").join(path)
+    }
+}
+
+fn push_unique_path(list: &mut Vec<std::path::PathBuf>, path: std::path::PathBuf) {
+    if !list.iter().any(|existing| existing == &path) {
+        list.push(path);
+    }
+}
+
+fn is_path_traversable(path: &Path) -> bool {
+    !matches!(
+        std::fs::symlink_metadata(path),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied
+    )
+}
+
+/// Builds the [`DaemonSandboxSpec`] for `mu-observable-hub` covering DuckDB storage, cold
+/// Parquet root, TLS certificate directories, resolver/CA files, and system libraries.
+#[must_use]
+pub fn build_hub_sandbox_spec(cfg: &HubSandboxConfig) -> DaemonSandboxSpec {
+    let mut read_paths = Vec::new();
+    for candidate in [
+        "/etc/resolv.conf",
+        "/etc/hosts",
+        "/etc/ssl",
+        "/etc/mu-observable-hub",
+        "/etc/muobserve",
+        "/usr",
+        "/lib",
+        "/lib64",
+        "/dev",
+        "/proc",
+    ] {
+        let p = Path::new(candidate);
+        if is_path_traversable(p) {
+            push_unique_path(&mut read_paths, p.to_path_buf());
+        }
+    }
+    for dir in &cfg.tls_dirs {
+        let abs_dir = normalize_absolute_path(dir);
+        if is_path_traversable(&abs_dir) {
+            push_unique_path(&mut read_paths, abs_dir);
+        }
+    }
+
+    let abs_db = normalize_absolute_path(&cfg.db_path);
+    let db_parent = abs_db
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("/var/lib/mu-observable-hub"))
+        .to_path_buf();
+    let abs_parquet = normalize_absolute_path(&cfg.parquet_root);
+
+    let mut write_paths = Vec::new();
+    push_unique_path(&mut write_paths, db_parent);
+    push_unique_path(&mut write_paths, abs_parquet);
+    push_unique_path(&mut write_paths, std::path::PathBuf::from("/tmp"));
+
+    DaemonSandboxSpec {
+        service_name: "mu-observable-hub".to_string(),
+        memlock_limit_kb: cfg.memlock_limit_kb,
+        enforce_landlock: cfg.enforce_landlock_on_linux,
+        set_no_new_privs: true,
+        require_selinux: false,
+        require_apparmor: false,
+        read_paths,
+        write_paths,
+        exec_paths: vec![
+            std::path::PathBuf::from("/usr/local/bin"),
+            std::path::PathBuf::from("/usr/bin"),
+        ],
+        bind_tcp_ports: Vec::new(),
+        connect_tcp_ports: Vec::new(),
+        scope_abstract_unix: false,
+        scope_signal: false,
+    }
+}
+
+/// Applies startup `RLIMIT_MEMLOCK`, host MAC posture inspection, `PR_SET_NO_NEW_PRIVS`, and
+/// Landlock self-confinement for `mu-observable-hub`.
+pub fn apply_hub_startup_sandbox(
+    cfg: &HubSandboxConfig,
+) -> Result<DaemonSandboxReport, MuObserveError> {
+    let spec = build_hub_sandbox_spec(cfg);
+    if cfg.enforce_landlock_on_linux {
+        let report = apply_daemon_self_sandbox(&spec)?;
+        Ok(report)
+    } else {
+        let _ = LandlockRuleBuilder::build_rules_from_paths(
+            &spec.read_paths,
+            &spec.write_paths,
+            &spec.exec_paths,
+        )?;
+        Ok(DaemonSandboxReport {
+            service_name: spec.service_name,
+            memlock_bytes: spec.memlock_limit_kb.saturating_mul(1024),
+            no_new_privs: false,
+            landlock: None,
+            mac_posture: detect_host_mac_posture(),
+        })
+    }
 }
 
 fn is_node_edge_collector(attr: &SanAttribution) -> bool {
@@ -1675,5 +1815,64 @@ mod tests {
         );
         stop_srv.store(true, std::sync::atomic::Ordering::Release);
         ingest_handle.abort();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_hub_sandbox_spec_paths_and_default_enforcement() {
+        let defaults = HubSandboxConfig::default();
+        assert!(
+            defaults.enforce_landlock_on_linux,
+            "HubSandboxConfig::default() must enable Landlock enforcement by default on Linux"
+        );
+        assert_eq!(defaults.memlock_limit_kb, 65_536);
+
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("data/hot.duckdb");
+        let parquet_root = dir.path().join("parquet");
+        let tls_dir = dir.path().join("tls");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&parquet_root).unwrap();
+        std::fs::create_dir_all(&tls_dir).unwrap();
+
+        let cfg = HubSandboxConfig {
+            db_path: db_path.clone(),
+            parquet_root: parquet_root.clone(),
+            tls_dirs: vec![tls_dir.clone()],
+            memlock_limit_kb: 65_536,
+            enforce_landlock_on_linux: false,
+        };
+        let spec = build_hub_sandbox_spec(&cfg);
+        assert_eq!(spec.service_name, "mu-observable-hub");
+        assert!(spec.set_no_new_privs);
+        assert_eq!(spec.memlock_limit_kb, 65_536);
+
+        for expected_ro in [
+            "/etc/resolv.conf",
+            "/etc/hosts",
+            "/etc/ssl",
+            "/usr",
+            "/lib",
+            "/lib64",
+            "/dev",
+            "/proc",
+        ] {
+            assert!(
+                spec.read_paths
+                    .contains(&std::path::PathBuf::from(expected_ro)),
+                "missing read_path {expected_ro}"
+            );
+        }
+        assert!(spec.read_paths.contains(&tls_dir));
+        assert!(spec
+            .write_paths
+            .contains(&db_path.parent().unwrap().to_path_buf()));
+        assert!(spec.write_paths.contains(&parquet_root));
+        assert!(spec.write_paths.contains(&std::path::PathBuf::from("/tmp")));
+
+        let report = apply_hub_startup_sandbox(&cfg).expect("apply hub sandbox dry-run");
+        assert_eq!(report.service_name, "mu-observable-hub");
+        assert_eq!(report.memlock_bytes, 65_536 * 1024);
+        assert!(report.landlock.is_none());
     }
 }

@@ -1,14 +1,14 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mu_observable_hub::{
-    build_mtls_server_config, execute_cli_command, non_empty_env_first, parse_bool_env_first,
-    parse_cli_args, resolve_db_path, resolve_parquet_root, resolve_tls_paths, CliCommand,
-    HotDuckDbStore, IngestServerConfig, McpServer, MtlsIngestServer, SanEnforcementPolicy,
+    apply_hub_startup_sandbox, build_mtls_server_config, execute_cli_command, non_empty_env_first,
+    parse_bool_env_first, parse_cli_args, resolve_db_path, resolve_parquet_root, resolve_tls_paths,
+    CliCommand, HotDuckDbStore, HubSandboxConfig, IngestServerConfig, McpServer, MtlsIngestServer,
+    SanEnforcementPolicy,
 };
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("mcp-stdio") {
         let mut cli_db: Option<PathBuf> = None;
@@ -70,45 +70,77 @@ async fn main() {
         let store = HotDuckDbStore::open(Some(&db_path), Some(&parquet_root))
             .expect("failed to open HotDuckDbStore");
 
-        let mcp_http_addr = non_empty_env_first(&[
-            "MU_OBSERVABLE_HUB_MCP_HTTP_ADDR",
-            "MU_OBSERVABLE_MCP_HTTP_ADDR",
-            "MUOBSERVE_MCP_HTTP_ADDR",
-        ])
-        .unwrap_or_else(|| "127.0.0.1:9480".to_string());
-        let mcp_store = store.clone();
-        let node_id = non_empty_env_first(&[
-            "MU_OBSERVABLE_HUB_NODE_ID",
-            "MU_OBSERVABLE_NODE_ID",
-            "MUOBSERVE_NODE_ID",
-        ])
-        .unwrap_or_else(|| "node-a".to_string());
-        let ingress_engine = mu_observable_hub::IngressEngine::new_with_listen_addr(
-            store.clone(),
-            node_id,
-            &mcp_http_addr,
-        );
-        mu_observable_hub::UpstreamHealthChecker::spawn(
-            ingress_engine.clone(),
-            std::time::Duration::from_secs(10),
-        );
-        let ingress_for_server = ingress_engine.clone();
-
-        tokio::spawn(async move {
-            if let Ok(listener) = tokio::net::TcpListener::bind(&mcp_http_addr).await {
-                tracing::info!(%mcp_http_addr, "mu-observable-hub MCP HTTP/SSE & Ingress server listening");
-                let router = McpServer::new(mcp_store).router_with_ingress(ingress_for_server);
-                let _ = axum::serve(listener, router).await;
-            }
-        });
-
-        let listen_addr = non_empty_env_first(&[
-            "MU_OBSERVABLE_HUB_LISTEN_ADDR",
-            "MU_OBSERVABLE_LISTEN_ADDR",
-            "MUOBSERVE_LISTEN_ADDR",
-        ])
-        .unwrap_or_else(|| "0.0.0.0:9443".to_string());
         let (ca_path, cert_path, key_path) = resolve_tls_paths();
+        let enforce_landlock = parse_bool_env_first(
+            &[
+                "MU_OBSERVABLE_HUB_ENFORCE_LANDLOCK",
+                "MU_OBSERVABLE_ENFORCE_LANDLOCK",
+                "MUOBSERVE_ENFORCE_LANDLOCK",
+            ],
+            true,
+        );
+
+        let mut tls_dirs = vec![
+            PathBuf::from("/etc/mu-observable-hub/tls"),
+            PathBuf::from("/etc/muobserve/tls"),
+        ];
+        for p in [&ca_path, &cert_path, &key_path] {
+            if let Some(parent) = p.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+                let pb = parent.to_path_buf();
+                if !tls_dirs.contains(&pb) {
+                    tls_dirs.push(pb);
+                }
+            }
+        }
+        if let Some(client_cert) = non_empty_env_first(&[
+            "MU_OBSERVABLE_HUB_TLS_CLIENT_CERT",
+            "MU_OBSERVABLE_TLS_CLIENT_CERT",
+            "MUOBSERVE_TLS_CLIENT_CERT",
+        ]) {
+            if let Some(parent) = Path::new(&client_cert)
+                .parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+            {
+                let pb = parent.to_path_buf();
+                if !tls_dirs.contains(&pb) {
+                    tls_dirs.push(pb);
+                }
+            }
+        }
+
+        let sandbox_cfg = HubSandboxConfig {
+            db_path: db_path.clone(),
+            parquet_root: parquet_root.clone(),
+            tls_dirs,
+            enforce_landlock_on_linux: enforce_landlock,
+            ..HubSandboxConfig::default()
+        };
+        // Apply self-sandbox on the main thread before creating the Tokio runtime so all
+        // worker threads inherit Landlock, PR_SET_NO_NEW_PRIVS, and RLIMIT_MEMLOCK.
+        let sandbox_report = apply_hub_startup_sandbox(&sandbox_cfg)
+            .unwrap_or_else(|e| panic!("failed to apply mu-observable-hub startup sandbox: {e}"));
+        let landlock_enforced = sandbox_report.landlock.as_ref().is_some_and(|l| l.enforced);
+        let landlock_status = sandbox_report
+            .landlock
+            .as_ref()
+            .map_or("Disabled", |l| l.status.as_str());
+        let effective_abi = sandbox_report
+            .landlock
+            .as_ref()
+            .and_then(|l| l.effective_abi);
+        tracing::info!(
+            service = %sandbox_report.service_name,
+            memlock_bytes = sandbox_report.memlock_bytes,
+            no_new_privs = sandbox_report.no_new_privs,
+            landlock_enforced,
+            landlock_status,
+            ?effective_abi,
+            active_lsms = ?sandbox_report.mac_posture.active_lsms,
+            selinux_enforcing = sandbox_report.mac_posture.selinux_enforcing,
+            apparmor_active = sandbox_report.mac_posture.apparmor_active,
+            apparmor_profile = ?sandbox_report.mac_posture.apparmor_profile,
+            "mu-observable-hub DaemonSandboxReport verified"
+        );
 
         let ca_pem = std::fs::read_to_string(&ca_path)
             .unwrap_or_else(|e| panic!("failed to read CA cert '{}': {e}", ca_path.display()));
@@ -142,21 +174,67 @@ async fn main() {
             ]),
         };
 
-        let server = MtlsIngestServer::new(store, ingest_cfg, Arc::new(tls_cfg));
-        let listener = tokio::net::TcpListener::bind(&listen_addr)
-            .await
-            .unwrap_or_else(|e| panic!("failed to bind listen address '{listen_addr}': {e}"));
-        tracing::info!(
-            %listen_addr,
-            db = %db_path.display(),
-            parquet = %parquet_root.display(),
-            "mu-observable-hub v{} mTLS ingestion & Fory RPC server listening",
-            env!("CARGO_PKG_VERSION")
-        );
-        if let Err(e) = server.serve(listener).await {
-            eprintln!("mu-observable-hub server error: {e}");
-            std::process::exit(1);
-        }
+        let mcp_http_addr = non_empty_env_first(&[
+            "MU_OBSERVABLE_HUB_MCP_HTTP_ADDR",
+            "MU_OBSERVABLE_MCP_HTTP_ADDR",
+            "MUOBSERVE_MCP_HTTP_ADDR",
+        ])
+        .unwrap_or_else(|| "127.0.0.1:9480".to_string());
+        let node_id = non_empty_env_first(&[
+            "MU_OBSERVABLE_HUB_NODE_ID",
+            "MU_OBSERVABLE_NODE_ID",
+            "MUOBSERVE_NODE_ID",
+        ])
+        .unwrap_or_else(|| "node-a".to_string());
+        let listen_addr = non_empty_env_first(&[
+            "MU_OBSERVABLE_HUB_LISTEN_ADDR",
+            "MU_OBSERVABLE_LISTEN_ADDR",
+            "MUOBSERVE_LISTEN_ADDR",
+        ])
+        .unwrap_or_else(|| "0.0.0.0:9443".to_string());
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("failed to build Tokio runtime");
+
+        rt.block_on(async move {
+            let mcp_store = store.clone();
+            let ingress_engine = mu_observable_hub::IngressEngine::new_with_listen_addr(
+                store.clone(),
+                node_id,
+                &mcp_http_addr,
+            );
+            mu_observable_hub::UpstreamHealthChecker::spawn(
+                ingress_engine.clone(),
+                std::time::Duration::from_secs(10),
+            );
+            let ingress_for_server = ingress_engine.clone();
+
+            tokio::spawn(async move {
+                if let Ok(listener) = tokio::net::TcpListener::bind(&mcp_http_addr).await {
+                    tracing::info!(%mcp_http_addr, "mu-observable-hub MCP HTTP/SSE & Ingress server listening");
+                    let router = McpServer::new(mcp_store).router_with_ingress(ingress_for_server);
+                    let _ = axum::serve(listener, router).await;
+                }
+            });
+
+            let server = MtlsIngestServer::new(store, ingest_cfg, Arc::new(tls_cfg));
+            let listener = tokio::net::TcpListener::bind(&listen_addr)
+                .await
+                .unwrap_or_else(|e| panic!("failed to bind listen address '{listen_addr}': {e}"));
+            tracing::info!(
+                %listen_addr,
+                db = %db_path.display(),
+                parquet = %parquet_root.display(),
+                "mu-observable-hub v{} mTLS ingestion & Fory RPC server listening",
+                env!("CARGO_PKG_VERSION")
+            );
+            if let Err(e) = server.serve(listener).await {
+                eprintln!("mu-observable-hub server error: {e}");
+                std::process::exit(1);
+            }
+        });
         return;
     }
 

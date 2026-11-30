@@ -848,42 +848,45 @@ impl UpstreamHealthChecker {
                     map.values().cloned().collect()
                 };
 
-                let probe_futures = upstreams.into_iter().map(|up| async move {
-                    let (_is_https, host, port, _) = parse_host_port(&up.target_url);
-                    let start = std::time::Instant::now();
-                    let success = tokio::time::timeout(
-                        probe_timeout,
-                        tokio::net::TcpStream::connect((host.as_str(), port)),
-                    )
-                    .await
-                    .is_ok_and(|res| res.is_ok());
+                let tls_connector = build_ingress_tls_connector().ok();
+                let probe_futures = upstreams.into_iter().map(|up| {
+                    let connector = tls_connector.clone();
+                    async move {
+                        let start = std::time::Instant::now();
+                        let success = probe_upstream_target(
+                            &up.target_url,
+                            probe_timeout,
+                            connector.as_ref(),
+                        )
+                        .await;
 
-                    let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+                        let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
 
-                    let mut lat_guard = up.latency_ms.lock().unwrap();
-                    *lat_guard = (*lat_guard * 0.7) + (latency_ms * 0.3); // EMA
+                        let mut lat_guard = up.latency_ms.lock().unwrap();
+                        *lat_guard = (*lat_guard * 0.7) + (latency_ms * 0.3); // EMA
 
-                    up.total_probes.fetch_add(1, Ordering::Relaxed);
-                    let mut health = up.health_state.lock().unwrap();
+                        up.total_probes.fetch_add(1, Ordering::Relaxed);
+                        let mut health = up.health_state.lock().unwrap();
 
-                    if success {
-                        up.success_count.fetch_add(1, Ordering::Relaxed);
-                        up.consecutive_failures.store(0, Ordering::Relaxed);
-                        *health = if *lat_guard > 500.0 {
-                            "DEGRADED".into()
+                        if success {
+                            up.success_count.fetch_add(1, Ordering::Relaxed);
+                            up.consecutive_failures.store(0, Ordering::Relaxed);
+                            *health = if *lat_guard > 500.0 {
+                                "DEGRADED".into()
+                            } else {
+                                "HEALTHY".into()
+                            };
                         } else {
-                            "HEALTHY".into()
-                        };
-                    } else {
-                        let fails = up.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
-                        *health = if fails >= 3 {
-                            "UNHEALTHY".into()
-                        } else {
-                            "DEGRADED".into()
-                        };
+                            let fails = up.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
+                            *health = if fails >= 3 {
+                                "UNHEALTHY".into()
+                            } else {
+                                "DEGRADED".into()
+                            };
+                        }
+                        up.last_check_ms
+                            .store(chrono::Utc::now().timestamp_millis(), Ordering::Relaxed);
                     }
-                    up.last_check_ms
-                        .store(chrono::Utc::now().timestamp_millis(), Ordering::Relaxed);
                 });
 
                 futures_util::future::join_all(probe_futures).await;
@@ -945,14 +948,46 @@ fn parse_host_port(target_url: &str) -> (bool, String, u16, String) {
     (is_https, host, port, base_path.to_string())
 }
 
-fn build_ingress_tls_connector() -> Result<tokio_rustls::TlsConnector, String> {
-    if rustls::crypto::CryptoProvider::get_default().is_none() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    }
+async fn probe_upstream_target(
+    target_url: &str,
+    probe_timeout: Duration,
+    tls_connector: Option<&tokio_rustls::TlsConnector>,
+) -> bool {
+    let (is_https, host, port, _) = parse_host_port(target_url);
+    let fut = async move {
+        let tcp = tokio::net::TcpStream::connect((host.as_str(), port))
+            .await
+            .ok()?;
+        if !is_https {
+            return Some(());
+        }
+        let connector = tls_connector?;
+        let host_hdr = format!("{host}:{port}");
+        let server_name = rustls::pki_types::ServerName::try_from(host).ok()?;
+        let mut tls_stream = connector.connect(server_name, tcp).await.ok()?;
+        // Send a lightweight HTTP/1.1 GET so TLS 1.3 post-handshake client-cert alerts
+        // are surfaced rather than masked by closing immediately after connect().
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let req = format!("GET /healthz HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n");
+        if tls_stream.write_all(req.as_bytes()).await.is_err() {
+            return None;
+        }
+        let _ = tls_stream.flush().await;
+        let mut buf = [0u8; 64];
+        match tls_stream.read(&mut buf).await {
+            Ok(_) => Some(()),
+            Err(_) => None,
+        }
+    };
+    tokio::time::timeout(probe_timeout, fut)
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+}
 
-    let mut root_store = rustls::RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    if let Some(ca_path) = crate::config::non_empty_env_first(&[
+fn build_ingress_tls_connector() -> Result<tokio_rustls::TlsConnector, String> {
+    let ca_path = crate::config::non_empty_env_first(&[
         "MU_OBSERVABLE_HUB_CA_CERT",
         "MU_OBSERVABLE_HUB_TLS_CA",
         "MU_OBSERVABLE_CA_CERT",
@@ -965,8 +1000,100 @@ fn build_ingress_tls_connector() -> Result<tokio_rustls::TlsConnector, String> {
             &[std::path::Path::new(crate::config::CANONICAL_CA_CERT_PATH)],
             &[std::path::Path::new(crate::config::LEGACY_CA_CERT_PATH)],
         )
-    }) {
-        if let Ok(ca_bytes) = std::fs::read(&ca_path) {
+    });
+
+    let env_client_cert = crate::config::non_empty_env_first(&[
+        "MU_OBSERVABLE_HUB_TLS_CLIENT_CERT",
+        "MU_OBSERVABLE_TLS_CLIENT_CERT",
+        "MUOBSERVE_TLS_CLIENT_CERT",
+        "MU_OBSERVABLE_HUB_CLIENT_CERT",
+        "MU_OBSERVABLE_CLIENT_CERT",
+        "MUOBSERVE_CLIENT_CERT",
+    ]);
+    let env_client_key = crate::config::non_empty_env_first(&[
+        "MU_OBSERVABLE_HUB_TLS_CLIENT_KEY",
+        "MU_OBSERVABLE_TLS_CLIENT_KEY",
+        "MUOBSERVE_TLS_CLIENT_KEY",
+        "MU_OBSERVABLE_HUB_CLIENT_KEY",
+        "MU_OBSERVABLE_CLIENT_KEY",
+        "MUOBSERVE_CLIENT_KEY",
+    ]);
+
+    let (client_cert_path, client_key_path) = match (env_client_cert, env_client_key) {
+        (Some(c), Some(k)) => (
+            Some(std::path::PathBuf::from(c)),
+            Some(std::path::PathBuf::from(k)),
+        ),
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(
+                "incomplete client mTLS configuration: both client cert and key must be set"
+                    .to_string(),
+            );
+        }
+        (None, None) => {
+            let fallback_cert = crate::config::non_empty_env_first(&[
+                "MU_OBSERVABLE_HUB_SERVER_CERT",
+                "MU_OBSERVABLE_SERVER_CERT",
+                "MUOBSERVE_SERVER_CERT",
+            ])
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                crate::config::resolve_existing_path_with_fallback(
+                    &[
+                        std::path::Path::new("/etc/mu-observable-hub/tls/client.crt"),
+                        std::path::Path::new(crate::config::CANONICAL_SERVER_CERT_PATH),
+                    ],
+                    &[
+                        std::path::Path::new("/etc/muobserve/tls/client.crt"),
+                        std::path::Path::new(crate::config::LEGACY_SERVER_CERT_PATH),
+                    ],
+                )
+            });
+            let fallback_key = crate::config::non_empty_env_first(&[
+                "MU_OBSERVABLE_HUB_SERVER_KEY",
+                "MU_OBSERVABLE_SERVER_KEY",
+                "MUOBSERVE_SERVER_KEY",
+            ])
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                crate::config::resolve_existing_path_with_fallback(
+                    &[
+                        std::path::Path::new("/etc/mu-observable-hub/tls/client.key"),
+                        std::path::Path::new(crate::config::CANONICAL_SERVER_KEY_PATH),
+                    ],
+                    &[
+                        std::path::Path::new("/etc/muobserve/tls/client.key"),
+                        std::path::Path::new(crate::config::LEGACY_SERVER_KEY_PATH),
+                    ],
+                )
+            });
+            match (fallback_cert, fallback_key) {
+                (Some(c), Some(k)) if c.exists() && k.exists() => (Some(c), Some(k)),
+                _ => (None, None),
+            }
+        }
+    };
+
+    build_ingress_tls_connector_from_paths(
+        ca_path.as_deref(),
+        client_cert_path.as_deref(),
+        client_key_path.as_deref(),
+    )
+}
+
+fn build_ingress_tls_connector_from_paths(
+    ca_path: Option<&std::path::Path>,
+    client_cert_path: Option<&std::path::Path>,
+    client_key_path: Option<&std::path::Path>,
+) -> Result<tokio_rustls::TlsConnector, String> {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(ca_path) = ca_path {
+        if let Ok(ca_bytes) = std::fs::read(ca_path) {
             let mut cursor = std::io::Cursor::new(ca_bytes);
             if let Ok(certs) = rustls::pki_types::CertificateDer::pem_reader_iter(&mut cursor)
                 .collect::<Result<Vec<_>, _>>()
@@ -1000,9 +1127,43 @@ fn build_ingress_tls_connector() -> Result<tokio_rustls::TlsConnector, String> {
         }
     }
 
-    let client_cfg = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    let builder = rustls::ClientConfig::builder().with_root_certificates(root_store);
+    let client_cfg = match (client_cert_path, client_key_path) {
+        (Some(cert_path), Some(key_path)) => {
+            let cert_bytes = std::fs::read(cert_path).map_err(|e| {
+                format!(
+                    "Failed to read TLS client cert '{}': {e}",
+                    cert_path.display()
+                )
+            })?;
+            let mut cert_cursor = std::io::Cursor::new(cert_bytes);
+            let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
+                rustls::pki_types::CertificateDer::pem_reader_iter(&mut cert_cursor)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("Failed to parse TLS client cert PEM: {e}"))?;
+
+            let key_bytes = std::fs::read(key_path).map_err(|e| {
+                format!(
+                    "Failed to read TLS client key '{}': {e}",
+                    key_path.display()
+                )
+            })?;
+            let mut key_cursor = std::io::Cursor::new(key_bytes);
+            let key = rustls::pki_types::PrivateKeyDer::from_pem_reader(&mut key_cursor)
+                .map_err(|e| format!("Failed to parse TLS client key PEM: {e}"))?;
+
+            builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|e| format!("Failed to build mTLS ClientConfig: {e}"))?
+        }
+        (None, None) => builder.with_no_client_auth(),
+        _ => {
+            return Err(
+                "incomplete client mTLS configuration: both client cert and key must be provided"
+                    .to_string(),
+            );
+        }
+    };
 
     Ok(tokio_rustls::TlsConnector::from(Arc::new(client_cfg)))
 }
@@ -1307,5 +1468,94 @@ mod tests {
                 None => std::env::remove_var(k),
             }
         }
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn test_upstream_probe_verifies_mtls_and_rejects_unauthenticated_client() {
+        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut ca_params = CertificateParams::new(vec!["probe-ca".to_string()]).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "probe-ca");
+        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_issuer = Issuer::from_params(&ca_params, &ca_key);
+
+        let srv_params =
+            CertificateParams::new(vec!["127.0.0.1".to_string(), "localhost".to_string()]).unwrap();
+        let srv_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
+
+        let cli_params =
+            CertificateParams::new(vec!["mu-observable-hub.node-a".to_string()]).unwrap();
+        let cli_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cli_cert = cli_params.signed_by(&cli_key, &ca_issuer).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.crt");
+        let cli_cert_path = dir.path().join("client.crt");
+        let cli_key_path = dir.path().join("client.key");
+        std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+        std::fs::write(&cli_cert_path, cli_cert.pem()).unwrap();
+        std::fs::write(&cli_key_path, cli_key.serialize_pem()).unwrap();
+
+        let srv_cfg = crate::server::build_mtls_server_config(
+            &ca_cert.pem(),
+            &srv_cert.pem(),
+            &srv_key.serialize_pem(),
+        )
+        .expect("server mTLS config");
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_cfg));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv_handle = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((stream, _)) = listener.accept().await {
+                    let acc = acceptor.clone();
+                    tokio::spawn(async move {
+                        if let Ok(mut tls) = acc.accept(stream).await {
+                            let mut buf = [0u8; 256];
+                            if tls.read(&mut buf).await.is_ok() {
+                                let _ = tls
+                                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                                    .await;
+                                let _ = tls.flush().await;
+                            }
+                        }
+                    });
+                }
+            }
+        });
+
+        let target_url = format!("https://127.0.0.1:{port}/healthz");
+        let mtls_connector = build_ingress_tls_connector_from_paths(
+            Some(&ca_path),
+            Some(&cli_cert_path),
+            Some(&cli_key_path),
+        )
+        .expect("mTLS connector");
+        assert!(
+            probe_upstream_target(&target_url, Duration::from_secs(2), Some(&mtls_connector)).await,
+            "HTTPS mTLS health probe with valid client cert must succeed"
+        );
+
+        let no_auth_connector = build_ingress_tls_connector_from_paths(Some(&ca_path), None, None)
+            .expect("TLS connector without client cert");
+        assert!(
+            !probe_upstream_target(
+                &target_url,
+                Duration::from_secs(2),
+                Some(&no_auth_connector)
+            )
+            .await,
+            "HTTPS mTLS health probe without client cert must fail against mTLS server"
+        );
+
+        srv_handle.abort();
     }
 }
