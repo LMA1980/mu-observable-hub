@@ -5,8 +5,9 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use mu_ci_isolation::{
-    apply_daemon_self_sandbox, DaemonSandboxReport, DaemonSandboxSpec, EffectiveSandboxPolicy,
-    IsolationBackend, KernelSandbox, NetworkEgressMode, SandboxBackendKind, SandboxExecutionPlan,
+    apply_daemon_self_sandbox, detect_host_mac_posture, DaemonSandboxReport, DaemonSandboxSpec,
+    EffectiveSandboxPolicy, IsolationBackend, KernelSandbox, LandlockRuleBuilder,
+    NetworkEgressMode, SandboxBackendKind, SandboxExecutionPlan,
 };
 use mu_observable_ipc::{
     create_fory_registry, decode_benchmark_run_batch, decode_log_batch, decode_metric_batch,
@@ -382,24 +383,40 @@ fn push_unique_path(list: &mut Vec<std::path::PathBuf>, path: std::path::PathBuf
     }
 }
 
+fn is_path_traversable(path: &Path) -> bool {
+    !matches!(
+        std::fs::symlink_metadata(path),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied
+    )
+}
+
 /// Builds the [`DaemonSandboxSpec`] for `mu-observable-hub` covering DuckDB storage, cold
 /// Parquet root, TLS certificate directories, resolver/CA files, and system libraries.
 #[must_use]
 pub fn build_hub_sandbox_spec(cfg: &HubSandboxConfig) -> DaemonSandboxSpec {
-    let mut read_paths = vec![
-        std::path::PathBuf::from("/etc/resolv.conf"),
-        std::path::PathBuf::from("/etc/hosts"),
-        std::path::PathBuf::from("/etc/ssl"),
-        std::path::PathBuf::from("/etc/mu-observable-hub"),
-        std::path::PathBuf::from("/etc/muobserve"),
-        std::path::PathBuf::from("/usr"),
-        std::path::PathBuf::from("/lib"),
-        std::path::PathBuf::from("/lib64"),
-        std::path::PathBuf::from("/dev"),
-        std::path::PathBuf::from("/proc"),
-    ];
+    let mut read_paths = Vec::new();
+    for candidate in [
+        "/etc/resolv.conf",
+        "/etc/hosts",
+        "/etc/ssl",
+        "/etc/mu-observable-hub",
+        "/etc/muobserve",
+        "/usr",
+        "/lib",
+        "/lib64",
+        "/dev",
+        "/proc",
+    ] {
+        let p = Path::new(candidate);
+        if is_path_traversable(p) {
+            push_unique_path(&mut read_paths, p.to_path_buf());
+        }
+    }
     for dir in &cfg.tls_dirs {
-        push_unique_path(&mut read_paths, normalize_absolute_path(dir));
+        let abs_dir = normalize_absolute_path(dir);
+        if is_path_traversable(&abs_dir) {
+            push_unique_path(&mut read_paths, abs_dir);
+        }
     }
 
     let abs_db = normalize_absolute_path(&cfg.db_path);
@@ -441,8 +458,23 @@ pub fn apply_hub_startup_sandbox(
     cfg: &HubSandboxConfig,
 ) -> Result<DaemonSandboxReport, MuObserveError> {
     let spec = build_hub_sandbox_spec(cfg);
-    let report = apply_daemon_self_sandbox(&spec)?;
-    Ok(report)
+    if cfg.enforce_landlock_on_linux {
+        let report = apply_daemon_self_sandbox(&spec)?;
+        Ok(report)
+    } else {
+        let _ = LandlockRuleBuilder::build_rules_from_paths(
+            &spec.read_paths,
+            &spec.write_paths,
+            &spec.exec_paths,
+        )?;
+        Ok(DaemonSandboxReport {
+            service_name: spec.service_name,
+            memlock_bytes: spec.memlock_limit_kb.saturating_mul(1024),
+            no_new_privs: false,
+            landlock: None,
+            mac_posture: detect_host_mac_posture(),
+        })
+    }
 }
 
 fn is_node_edge_collector(attr: &SanAttribution) -> bool {
