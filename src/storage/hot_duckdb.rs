@@ -4501,28 +4501,28 @@ mod tests {
         let ro_store = HotDuckDbStore::open(Some(p), None).expect("ro snapshot fallback");
         assert_eq!(ro_store.count_rows("otel_logs").unwrap(), 0);
 
-        let pid_prefix = format!("muobserve-ro-{}-", std::process::id());
-        let has_live_snapshot = std::fs::read_dir(std::env::temp_dir())
-            .expect("read temp_dir")
-            .filter_map(Result::ok)
-            .any(|e| e.file_name().to_string_lossy().starts_with(&pid_prefix));
+        let snap_paths = ro_store
+            ._snapshot_guard
+            .as_ref()
+            .expect("snapshot guard active")
+            .0
+            .clone();
+        assert!(!snap_paths.is_empty(), "expected tracked snapshot paths");
         assert!(
-            has_live_snapshot,
-            "expected ephemeral snapshot matching prefix {pid_prefix}"
+            snap_paths[0].exists(),
+            "expected snapshot file to exist while open: {}",
+            snap_paths[0].display()
         );
 
         drop(ro_store);
 
-        let remaining: Vec<String> = std::fs::read_dir(std::env::temp_dir())
-            .expect("read temp_dir")
-            .filter_map(Result::ok)
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with(&pid_prefix))
-            .collect();
-        assert!(
-            remaining.is_empty(),
-            "SnapshotCleanupGuard leaked ephemeral files on Drop: {remaining:?}"
-        );
+        for sp in &snap_paths {
+            assert!(
+                !sp.exists(),
+                "SnapshotCleanupGuard leaked ephemeral file on Drop: {}",
+                sp.display()
+            );
+        }
     }
 
     #[test]
@@ -4540,6 +4540,7 @@ mod tests {
             .arg("storage::hot_duckdb::tests::helper_child_probe_locked_duckdb")
             .arg("--nocapture")
             .env("MUOBSERVE_TEST_LOCKED_DB_PATH", &db_path)
+            .env("TMPDIR", dir.path())
             .output()
             .expect("spawn child lock probe");
         assert!(
