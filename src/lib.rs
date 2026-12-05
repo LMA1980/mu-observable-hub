@@ -38,11 +38,12 @@ pub use analytics::{
     DEFAULT_SMARTSCAPE_WINDOW_SECS,
 };
 pub use cli::{
-    execute_cli_command, migrate_actionrunner_duckdb, parse_cli_args, ActionRunnerMigrationReport,
-    CliCommand,
+    execute_cli_command, execute_cli_from_paths, migrate_actionrunner_duckdb, parse_cli_args,
+    ActionRunnerMigrationReport, CliCommand,
 };
 pub use config::{
-    env_var_first, non_empty_env_first, parse_bool_env_first, resolve_db_path,
+    env_var_first, non_empty_env_first, parse_bool_env_first, resolve_compact_schedule_secs,
+    resolve_compactor_config_from_env, resolve_db_path, resolve_operator_token,
     resolve_parquet_root, resolve_path_with_fallback, resolve_secret_env_pairs, resolve_tls_paths,
 };
 pub use error::{MuObserveError, StorageError};

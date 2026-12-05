@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::analytics::{evaluate_canary_slo, evaluate_regression_gate};
-use crate::config::{non_empty_env_first, resolve_parquet_root};
+use crate::config::{
+    non_empty_env_first, resolve_db_path, resolve_operator_token, resolve_parquet_root,
+};
 use crate::error::MuObserveError;
 use crate::mcp::McpServer;
 use crate::sql_guard::{execute_guarded_sql, DEFAULT_SQL_MAX_ROWS, DEFAULT_SQL_TIMEOUT_MS};
@@ -263,8 +265,11 @@ pub fn parse_cli_args(args: &[String]) -> Result<(Option<PathBuf>, CliCommand), 
                 .and_then(|s| s.parse::<u32>().ok())
                 .or_else(|| {
                     non_empty_env_first(&[
+                        "MU_OBSERVABLE_HUB_RAW_TTL_DAYS",
                         "MU_OBSERVABLE_HUB_RAW_TELEMETRY_TTL_DAYS",
+                        "MU_OBSERVABLE_RAW_TTL_DAYS",
                         "MU_OBSERVABLE_RAW_TELEMETRY_TTL_DAYS",
+                        "MUOBSERVE_RAW_TTL_DAYS",
                         "MUOBSERVE_RAW_TELEMETRY_TTL_DAYS",
                     ])
                     .and_then(|s| s.parse::<u32>().ok())
@@ -565,6 +570,213 @@ pub fn execute_cli_command(
     }
 }
 
+/// Opens the appropriate exclusive (mutating) or snapshot-capable (read-only) [`HotDuckDbStore`]
+/// for `cmd` and executes it, delegating `compact` over loopback HTTP when the database is locked
+/// and an operator bearer token is configured.
+pub fn execute_cli_from_paths(
+    cli_db_path: Option<&Path>,
+    cmd: &CliCommand,
+) -> Result<Value, MuObserveError> {
+    let cli_parquet_root = match cmd {
+        CliCommand::Compact { parquet_root, .. } => parquet_root.as_deref(),
+        _ => None,
+    };
+    let db_path = resolve_db_path(cli_db_path, false);
+    let parquet_root = resolve_parquet_root(cli_parquet_root, db_path.as_deref(), false);
+    let is_mutating = matches!(
+        cmd,
+        CliCommand::Compact { .. } | CliCommand::MigrateActionRunner { .. }
+    );
+
+    if is_mutating {
+        match HotDuckDbStore::open_exclusive(db_path.as_deref(), parquet_root.as_deref()) {
+            Ok(store) => execute_cli_command(&store, cmd),
+            Err(open_err) => {
+                if let CliCommand::Compact {
+                    hot_retention_days,
+                    raw_telemetry_ttl_days,
+                    max_store_bytes,
+                    min_free_disk_bytes,
+                    ..
+                } = cmd
+                {
+                    if let Some(token) = resolve_operator_token() {
+                        return trigger_loopback_admin_compact(
+                            &token,
+                            *hot_retention_days,
+                            *raw_telemetry_ttl_days,
+                            *max_store_bytes,
+                            *min_free_disk_bytes,
+                        );
+                    }
+                    return Err(MuObserveError::Validation(format!(
+                        "Cannot open DuckDB exclusively for compaction ({open_err}); \
+                         when mu-observable-hub --serve is running, configure \
+                         MU_OBSERVABLE_HUB_OPERATOR_TOKEN[_FILE] to delegate via \
+                         POST /api/v1/admin/compact or rely on in-process periodic compaction"
+                    )));
+                }
+                Err(open_err)
+            }
+        }
+    } else {
+        let store = HotDuckDbStore::open(db_path.as_deref(), parquet_root.as_deref())?;
+        execute_cli_command(&store, cmd)
+    }
+}
+
+fn resolve_loopback_compact_addr(raw_addr: &str) -> Result<std::net::SocketAddr, MuObserveError> {
+    let trimmed = raw_addr.trim();
+    let normalized = if let Some(port) = trimmed.strip_prefix("0.0.0.0:") {
+        format!("127.0.0.1:{port}")
+    } else if let Some(port) = trimmed.strip_prefix("[::]:") {
+        format!("[::1]:{port}")
+    } else if let Some(port) = trimmed.strip_prefix("localhost:") {
+        format!("127.0.0.1:{port}")
+    } else {
+        trimmed.to_string()
+    };
+    let sock_addr: std::net::SocketAddr = normalized.parse().map_err(|e| {
+        MuObserveError::Validation(format!(
+            "Invalid loopback address '{trimmed}' for /api/v1/admin/compact: {e}"
+        ))
+    })?;
+    if !sock_addr.ip().is_loopback() {
+        return Err(MuObserveError::Validation(format!(
+            "Refusing to send cleartext operator bearer token to non-loopback address '{sock_addr}'"
+        )));
+    }
+    Ok(sock_addr)
+}
+
+fn decode_http_response_body(head: &str, resp_body: &str) -> Result<String, MuObserveError> {
+    let is_chunked = head.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(name, val)| {
+            name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+        })
+    });
+    if !is_chunked {
+        return Ok(resp_body.trim().to_string());
+    }
+    let bytes = resp_body.as_bytes();
+    let mut out = Vec::new();
+    let mut pos = 0;
+    loop {
+        let Some(rel_crlf) = bytes[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Err(MuObserveError::Validation(
+                "Malformed chunked HTTP response from /api/v1/admin/compact".into(),
+            ));
+        };
+        let size_line = std::str::from_utf8(&bytes[pos..pos + rel_crlf])
+            .map_err(|_| MuObserveError::Validation("Invalid UTF-8 in HTTP chunk size".into()))?;
+        let hex_size = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_size, 16).map_err(|_| {
+            MuObserveError::Validation(format!("Invalid HTTP chunk size '{hex_size}'"))
+        })?;
+        pos += rel_crlf + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        if pos + chunk_len + 2 > bytes.len() {
+            return Err(MuObserveError::Validation(
+                "Truncated chunked HTTP response from /api/v1/admin/compact".into(),
+            ));
+        }
+        out.extend_from_slice(&bytes[pos..pos + chunk_len]);
+        pos += chunk_len + 2;
+    }
+    String::from_utf8(out)
+        .map(|s| s.trim().to_string())
+        .map_err(|_| MuObserveError::Validation("Non-UTF-8 chunked response body".into()))
+}
+
+fn trigger_loopback_admin_compact(
+    bearer_token: &str,
+    hot_retention_days: u32,
+    raw_telemetry_ttl_days: u32,
+    max_store_bytes: Option<u64>,
+    min_free_disk_bytes: Option<u64>,
+) -> Result<Value, MuObserveError> {
+    let addr = non_empty_env_first(&[
+        "MU_OBSERVABLE_HUB_MCP_HTTP_ADDR",
+        "MU_OBSERVABLE_MCP_HTTP_ADDR",
+        "MUOBSERVE_MCP_HTTP_ADDR",
+    ])
+    .unwrap_or_else(|| "127.0.0.1:9480".to_string());
+    let sock_addr = resolve_loopback_compact_addr(&addr)?;
+    trigger_loopback_admin_compact_at(
+        sock_addr,
+        bearer_token,
+        hot_retention_days,
+        raw_telemetry_ttl_days,
+        max_store_bytes,
+        min_free_disk_bytes,
+    )
+}
+
+fn trigger_loopback_admin_compact_at(
+    sock_addr: std::net::SocketAddr,
+    bearer_token: &str,
+    hot_retention_days: u32,
+    raw_telemetry_ttl_days: u32,
+    max_store_bytes: Option<u64>,
+    min_free_disk_bytes: Option<u64>,
+) -> Result<Value, MuObserveError> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    if !sock_addr.ip().is_loopback() {
+        return Err(MuObserveError::Validation(format!(
+            "Refusing to send cleartext operator bearer token to non-loopback address '{sock_addr}'"
+        )));
+    }
+    if bearer_token.contains(['\r', '\n']) {
+        return Err(MuObserveError::Validation(
+            "Operator bearer token must not contain CR/LF characters".into(),
+        ));
+    }
+
+    let body = serde_json::to_string(&json!({
+        "hot_retention_days": hot_retention_days,
+        "raw_telemetry_ttl_days": raw_telemetry_ttl_days,
+        "max_store_bytes": max_store_bytes,
+        "min_free_disk_bytes": min_free_disk_bytes,
+    }))?;
+
+    let mut stream = TcpStream::connect(sock_addr)?;
+    stream.set_read_timeout(Some(Duration::from_secs(300)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+
+    let req = format!(
+        "POST /api/v1/admin/compact HTTP/1.0\r\n\
+         Host: {sock_addr}\r\n\
+         Authorization: Bearer {bearer_token}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n\
+         {body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes())?;
+    stream.flush()?;
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw)?;
+    let resp_str = String::from_utf8_lossy(&raw);
+    let (head, resp_body) = resp_str.split_once("\r\n\r\n").ok_or_else(|| {
+        MuObserveError::Validation("Invalid HTTP response from /api/v1/admin/compact".into())
+    })?;
+    let decoded_body = decode_http_response_body(head, resp_body)?;
+    let status_line = head.lines().next().unwrap_or("");
+    if !status_line.contains(" 200 ") {
+        return Err(MuObserveError::Validation(format!(
+            "Loopback /api/v1/admin/compact returned '{status_line}': {decoded_body}"
+        )));
+    }
+    Ok(serde_json::from_str(&decoded_body)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -758,5 +970,95 @@ mod tests {
         assert_eq!(report.ttl_pruned_files, 0);
         assert_eq!(store.count_rows("otel_logs").unwrap(), 0);
         assert_eq!(store.count_rows("v_logs").unwrap(), 1);
+    }
+
+    #[test]
+    fn test_resolve_loopback_compact_addr_enforces_loopback_only() {
+        assert_eq!(
+            resolve_loopback_compact_addr("0.0.0.0:9480").unwrap(),
+            "127.0.0.1:9480".parse().unwrap()
+        );
+        assert_eq!(
+            resolve_loopback_compact_addr("[::]:9480").unwrap(),
+            "[::1]:9480".parse().unwrap()
+        );
+        assert_eq!(
+            resolve_loopback_compact_addr("localhost:9480").unwrap(),
+            "127.0.0.1:9480".parse().unwrap()
+        );
+        assert_eq!(
+            resolve_loopback_compact_addr("127.0.0.1:9480").unwrap(),
+            "127.0.0.1:9480".parse().unwrap()
+        );
+        assert!(resolve_loopback_compact_addr("192.0.2.10:9480").is_err());
+        assert!(resolve_loopback_compact_addr("not-an-addr").is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg_attr(miri, ignore)]
+    async fn test_loopback_admin_compact_client_against_axum_router() {
+        use std::sync::Arc;
+
+        use mu_observable_ipc::OtelLogEntry;
+
+        use crate::ingress::IngressEngine;
+        use crate::server::{build_console_api_router_with_auth, MuAuthFolioVerifier};
+        use crate::storage::parquet_compactor::CompactionReport;
+
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("loopback.duckdb");
+        let parquet_root = dir.path().join("parquet");
+        let store =
+            HotDuckDbStore::open_exclusive(Some(&db_path), Some(&parquet_root)).expect("open db");
+
+        let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
+        store
+            .insert_logs(&[OtelLogEntry {
+                timestamp_unix_nano: now_ns - 1_000_000_000,
+                trace_id: "tr-lb-1".into(),
+                span_id: "sp-lb-1".into(),
+                severity_number: 9,
+                severity_text: "INFO".into(),
+                service_name: "mu-observable-hub".into(),
+                node_id: "node-a".into(),
+                body: "recent log flushed by retention=0".into(),
+                attributes_json: "{}".into(),
+                job_id: None,
+                stage_id: None,
+            }])
+            .expect("insert log");
+
+        let ingress = IngressEngine::new(store.clone(), "node-a".to_string());
+        let verifier = MuAuthFolioVerifier::locked_down(None);
+        verifier.set_service_token_for_test(Some("loopback-op-token"));
+        let app = build_console_api_router_with_auth(store.clone(), ingress, Arc::new(verifier));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let bad_err = tokio::task::spawn_blocking(move || {
+            trigger_loopback_admin_compact_at(addr, "wrong-token", 0, 60, None, None)
+        })
+        .await
+        .unwrap();
+        assert!(bad_err.is_err());
+
+        let ok_val = tokio::task::spawn_blocking(move || {
+            trigger_loopback_admin_compact_at(addr, "loopback-op-token", 0, 60, None, None)
+        })
+        .await
+        .unwrap()
+        .expect("loopback admin compact succeeds");
+        let report: CompactionReport = serde_json::from_value(ok_val).expect("parse report");
+        assert_eq!(report.exported_logs, 1);
+        assert_eq!(store.count_rows("otel_logs").unwrap(), 0);
+        assert_eq!(store.count_rows("v_logs").unwrap(), 1);
+
+        server_task.abort();
     }
 }

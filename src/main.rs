@@ -2,10 +2,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mu_observable_hub::{
-    apply_hub_startup_sandbox, build_mtls_server_config, execute_cli_command, non_empty_env_first,
-    parse_bool_env_first, parse_cli_args, resolve_db_path, resolve_parquet_root, resolve_tls_paths,
-    CliCommand, HotDuckDbStore, HubSandboxConfig, IngestServerConfig, McpServer, MtlsIngestServer,
-    SanEnforcementPolicy,
+    apply_hub_startup_sandbox, build_mtls_server_config, execute_cli_from_paths,
+    non_empty_env_first, parse_bool_env_first, parse_cli_args, resolve_compact_schedule_secs,
+    resolve_compactor_config_from_env, resolve_db_path, resolve_parquet_root, resolve_tls_paths,
+    HotDuckDbStore, HubSandboxConfig, IngestServerConfig, McpServer, MtlsIngestServer,
+    ParquetCompactor, SanEnforcementPolicy,
 };
 
 fn main() {
@@ -66,9 +67,15 @@ fn main() {
         let db_path = resolve_db_path(None, true).expect("resolved database path");
         let parquet_root =
             resolve_parquet_root(None, Some(&db_path), true).expect("resolved parquet root");
+        std::fs::create_dir_all(&parquet_root).unwrap_or_else(|e| {
+            panic!(
+                "failed to create parquet_root directory '{}': {e}",
+                parquet_root.display()
+            )
+        });
 
-        let store = HotDuckDbStore::open(Some(&db_path), Some(&parquet_root))
-            .expect("failed to open HotDuckDbStore");
+        let store = HotDuckDbStore::open_exclusive(Some(&db_path), Some(&parquet_root))
+            .expect("failed to open exclusive HotDuckDbStore");
 
         let (ca_path, cert_path, key_path) = resolve_tls_paths();
         let enforce_landlock = parse_bool_env_first(
@@ -219,6 +226,65 @@ fn main() {
                 }
             });
 
+            let (compact_interval_secs, compact_startup_delay_secs) =
+                resolve_compact_schedule_secs();
+            if compact_interval_secs > 0 {
+                let compact_store = store.clone();
+                let compact_parquet_root = parquet_root.clone();
+                tokio::spawn(async move {
+                    if compact_startup_delay_secs > 0 {
+                        tokio::time::sleep(std::time::Duration::from_secs(
+                            compact_startup_delay_secs,
+                        ))
+                        .await;
+                    }
+                    let mut ticker = tokio::time::interval(std::time::Duration::from_secs(
+                        compact_interval_secs,
+                    ));
+                    loop {
+                        ticker.tick().await;
+                        let store_clone = compact_store.clone();
+                        let cfg = resolve_compactor_config_from_env(compact_parquet_root.clone());
+                        match tokio::task::spawn_blocking(move || {
+                            let now_ns =
+                                chrono::Utc::now().timestamp_nanos_opt().unwrap_or_else(|| {
+                                    chrono::Utc::now()
+                                        .timestamp_millis()
+                                        .saturating_mul(1_000_000)
+                                });
+                            ParquetCompactor::new(cfg).compact_at_now(&store_clone, now_ns)
+                        })
+                        .await
+                        {
+                            Ok(Ok(report)) => {
+                                tracing::info!(
+                                    exported_logs = report.exported_logs,
+                                    exported_spans = report.exported_spans,
+                                    exported_metrics = report.exported_metrics,
+                                    exported_tests = report.exported_tests,
+                                    exported_benchmarks = report.exported_benchmarks,
+                                    ttl_pruned_files = report.ttl_pruned_files,
+                                    files_written = report.parquet_files_written.len(),
+                                    "mu-observable-hub periodic cold Parquet compaction completed"
+                                );
+                            }
+                            Ok(Err(e)) => {
+                                tracing::warn!(
+                                    error = %e,
+                                    "mu-observable-hub periodic cold Parquet compaction failed"
+                                );
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    error = %e,
+                                    "mu-observable-hub periodic cold Parquet compaction task failed"
+                                );
+                            }
+                        }
+                    }
+                });
+            }
+
             let server = MtlsIngestServer::new(store, ingest_cfg, Arc::new(tls_cfg));
             let listener = tokio::net::TcpListener::bind(&listen_addr)
                 .await
@@ -240,27 +306,16 @@ fn main() {
 
     if !args.is_empty() {
         match parse_cli_args(&args) {
-            Ok((cli_db_path, cmd)) => {
-                let cli_parquet_root: Option<PathBuf> = match &cmd {
-                    CliCommand::Compact { parquet_root, .. } => parquet_root.clone(),
-                    _ => None,
-                };
-                let db_path = resolve_db_path(cli_db_path.as_deref(), false);
-                let parquet_root =
-                    resolve_parquet_root(cli_parquet_root.as_deref(), db_path.as_deref(), false);
-                let store = HotDuckDbStore::open(db_path.as_deref(), parquet_root.as_deref())
-                    .expect("failed to open HotDuckDbStore");
-                match execute_cli_command(&store, &cmd) {
-                    Ok(out) => {
-                        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
-                        return;
-                    }
-                    Err(e) => {
-                        eprintln!("mu-observable-hub error: {e}");
-                        std::process::exit(1);
-                    }
+            Ok((cli_db_path, cmd)) => match execute_cli_from_paths(cli_db_path.as_deref(), &cmd) {
+                Ok(out) => {
+                    println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+                    return;
                 }
-            }
+                Err(e) => {
+                    eprintln!("mu-observable-hub error: {e}");
+                    std::process::exit(1);
+                }
+            },
             Err(_) => {
                 let _ = PathBuf::new();
             }

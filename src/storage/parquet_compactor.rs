@@ -76,6 +76,11 @@ pub struct CompactionReport {
     pub parquet_files_written: Vec<PathBuf>,
 }
 
+/// Threshold above which a signal table is compacted in 24-hour slices so concurrent
+/// HA lease renewals and OTLP ingest are never blocked by a single multi-million-row lock hold.
+const DEFAULT_COMPACT_CHUNK_THRESHOLD: i64 = 500_000;
+const DAY_SLICE_NS: i64 = 86_400_000_000_000;
+
 /// Background compactor exporting aged rows (`< cutoff_unix_nano`) from `hot.duckdb` into
 /// Hive-partitioned Zstd Parquet files (`signal=<type>/year=YYYY/month=MM/part-<cutoff>.parquet`),
 /// registering cold log shards in `log_shards_catalog`, updating `log_inverted_index`,
@@ -104,17 +109,19 @@ impl ParquetCompactor {
         store: &HotDuckDbStore,
         now_unix_nano: i64,
     ) -> Result<CompactionReport, MuObserveError> {
+        let _compact_guard = store.lock_compaction()?;
         let retention_ns = i64::from(self.config.hot_retention_days)
             .saturating_mul(86_400)
             .saturating_mul(1_000_000_000);
         let cutoff_unix_nano = now_unix_nano.saturating_sub(retention_ns);
-        let mut report = self.compact_before(store, cutoff_unix_nano)?;
+        let mut report =
+            self.compact_before_unlocked(store, cutoff_unix_nano, DEFAULT_COMPACT_CHUNK_THRESHOLD)?;
 
         let ttl_ns = i64::from(self.config.raw_telemetry_ttl_days)
             .saturating_mul(86_400)
             .saturating_mul(1_000_000_000);
         let ttl_cutoff_nano = now_unix_nano.saturating_sub(ttl_ns);
-        report.ttl_pruned_files = self.enforce_cold_ttl(store, ttl_cutoff_nano)?;
+        report.ttl_pruned_files = self.enforce_cold_ttl_unlocked(store, ttl_cutoff_nano)?;
 
         if self.config.max_store_bytes.is_some() || self.config.min_free_disk_bytes.is_some() {
             let max_store = self.config.max_store_bytes.unwrap_or(u64::MAX);
@@ -141,8 +148,30 @@ impl ParquetCompactor {
         store: &HotDuckDbStore,
         cutoff_unix_nano: i64,
     ) -> Result<CompactionReport, MuObserveError> {
+        self.compact_before_with_chunk_threshold(
+            store,
+            cutoff_unix_nano,
+            DEFAULT_COMPACT_CHUNK_THRESHOLD,
+        )
+    }
+
+    pub(crate) fn compact_before_with_chunk_threshold(
+        &self,
+        store: &HotDuckDbStore,
+        cutoff_unix_nano: i64,
+        chunk_threshold: i64,
+    ) -> Result<CompactionReport, MuObserveError> {
+        let _compact_guard = store.lock_compaction()?;
+        self.compact_before_unlocked(store, cutoff_unix_nano, chunk_threshold)
+    }
+
+    fn compact_before_unlocked(
+        &self,
+        store: &HotDuckDbStore,
+        cutoff_unix_nano: i64,
+        chunk_threshold: i64,
+    ) -> Result<CompactionReport, MuObserveError> {
         let mut report = CompactionReport::default();
-        let conn = store.lock_conn()?;
 
         let signals = [
             ("otel_logs", "logs", "timestamp_unix_nano"),
@@ -153,113 +182,213 @@ impl ParquetCompactor {
         ];
 
         for (table, signal, ts_col) in signals {
-            let count_sql = format!("SELECT COUNT(*) FROM {table} WHERE {ts_col} < ?1");
-            let eligible: i64 =
-                conn.query_row(&count_sql, params![cutoff_unix_nano], |r| r.get(0))?;
-            if eligible <= 0 {
+            let (eligible, min_ts) = {
+                let conn = store.lock_conn()?;
+                let count_sql = format!("SELECT COUNT(*) FROM {table} WHERE {ts_col} < ?1");
+                let eligible: i64 =
+                    conn.query_row(&count_sql, params![cutoff_unix_nano], |r| r.get(0))?;
+                if eligible <= 0 {
+                    continue;
+                }
+                let min_sql =
+                    format!("SELECT COALESCE(MIN({ts_col}), ?1) FROM {table} WHERE {ts_col} < ?1");
+                let min_ts: i64 =
+                    conn.query_row(&min_sql, params![cutoff_unix_nano], |r| r.get(0))?;
+                (eligible, min_ts)
+            };
+
+            if eligible <= chunk_threshold {
+                let exported = self.export_and_prune_slice(
+                    store,
+                    table,
+                    signal,
+                    ts_col,
+                    cutoff_unix_nano,
+                    &mut report,
+                )?;
+                let _ = exported;
                 continue;
             }
 
-            let min_max_sql = format!(
-                "SELECT COALESCE(MIN({ts_col}), ?1), COALESCE(MAX({ts_col}), ?1) FROM {table} WHERE {ts_col} < ?1"
-            );
-            let (min_ts, max_ts): (i64, i64) =
-                conn.query_row(&min_max_sql, params![cutoff_unix_nano], |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })?;
+            let mut slice_cursor = min_ts;
+            loop {
+                let next_upper = {
+                    let conn = store.lock_conn()?;
+                    let slice_min_sql =
+                        format!("SELECT MIN({ts_col}) FROM {table} WHERE {ts_col} < ?1");
+                    let remaining_min: Option<i64> =
+                        conn.query_row(&slice_min_sql, params![cutoff_unix_nano], |r| r.get(0))?;
+                    let Some(cur_min) = remaining_min else {
+                        break;
+                    };
+                    slice_cursor = slice_cursor.max(cur_min);
+                    let candidate = slice_cursor.saturating_add(DAY_SLICE_NS);
+                    if candidate <= slice_cursor || candidate >= cutoff_unix_nano {
+                        cutoff_unix_nano
+                    } else {
+                        candidate
+                    }
+                };
 
-            let dt = Utc.timestamp_nanos(min_ts);
-            let year = dt.year();
-            let month = dt.month();
-
-            let part_dir = self
-                .config
-                .parquet_root
-                .join(format!("signal={signal}"))
-                .join(format!("year={year:04}"))
-                .join(format!("month={month:02}"));
-            std::fs::create_dir_all(&part_dir)?;
-
-            let file_name = format!("part-{cutoff_unix_nano}-{eligible}.parquet");
-            let target_file = part_dir.join(&file_name);
-            let escaped_target = escape_sql_literal(&target_file.to_string_lossy());
-
-            conn.execute_batch("BEGIN TRANSACTION;")?;
-            let copy_sql = format!(
-                "COPY (SELECT * FROM {table} WHERE {ts_col} < {cutoff_unix_nano}) \
-                 TO '{escaped_target}' (FORMAT PARQUET, COMPRESSION ZSTD);"
-            );
-            if let Err(e) = conn.execute_batch(&copy_sql) {
-                let _ = conn.execute_batch("ROLLBACK;");
-                return Err(MuObserveError::DuckDb(e));
-            }
-
-            if signal == "logs" {
-                let byte_size = std::fs::metadata(&target_file)
-                    .map(|m| m.len() as i64)
-                    .unwrap_or(0);
-                let shard_id = format!("shard-logs-{cutoff_unix_nano}-{eligible}");
-                let tier = resolve_cold_tier();
-                let storage_uri = target_file.to_string_lossy().to_string();
-
-                if let Err(e) = conn.execute(
-                    r#"
-                    INSERT OR REPLACE INTO log_shards_catalog (
-                        shard_id, tier, storage_uri, min_timestamp_ns, max_timestamp_ns, row_count, byte_size
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                    "#,
-                    params![
-                        shard_id,
-                        tier,
-                        storage_uri,
-                        min_ts,
-                        max_ts,
-                        eligible,
-                        byte_size
-                    ],
-                ) {
-                    let _ = conn.execute_batch("ROLLBACK;");
-                    return Err(MuObserveError::DuckDb(e));
+                let exported = self.export_and_prune_slice(
+                    store,
+                    table,
+                    signal,
+                    ts_col,
+                    next_upper,
+                    &mut report,
+                )?;
+                slice_cursor = next_upper;
+                if next_upper >= cutoff_unix_nano || exported == 0 {
+                    break;
                 }
-
-                if let Err(e) = conn.execute(
-                    "UPDATE log_inverted_index SET shard_id = ?1 WHERE shard_id = 'hot' AND timestamp_unix_nano < ?2",
-                    params![shard_id, cutoff_unix_nano],
-                ) {
-                    let _ = conn.execute_batch("ROLLBACK;");
-                    return Err(MuObserveError::DuckDb(e));
-                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
             }
-
-            let delete_sql = format!("DELETE FROM {table} WHERE {ts_col} < ?1");
-            if let Err(e) = conn.execute(&delete_sql, params![cutoff_unix_nano]) {
-                let _ = conn.execute_batch("ROLLBACK;");
-                return Err(MuObserveError::DuckDb(e));
-            }
-            conn.execute_batch("COMMIT;")?;
-
-            let exported_u64 = eligible as u64;
-            match signal {
-                "logs" => report.exported_logs += exported_u64,
-                "spans" => report.exported_spans += exported_u64,
-                "metrics" => report.exported_metrics += exported_u64,
-                "tests" => report.exported_tests += exported_u64,
-                "benchmarks" => report.exported_benchmarks += exported_u64,
-                _ => {}
-            }
-            report.parquet_files_written.push(target_file);
         }
 
-        register_unified_views(&conn, Some(&self.config.parquet_root))?;
+        {
+            let conn = store.lock_conn()?;
+            register_unified_views(&conn, Some(&self.config.parquet_root))?;
+            if !report.parquet_files_written.is_empty() && store.db_path().is_some() {
+                let _ = conn.execute_batch("CHECKPOINT;");
+            }
+        }
         if !report.parquet_files_written.is_empty() {
             store.bump_write_seq();
         }
         Ok(report)
     }
 
+    fn export_and_prune_slice(
+        &self,
+        store: &HotDuckDbStore,
+        table: &str,
+        signal: &str,
+        ts_col: &str,
+        slice_cutoff_nano: i64,
+        report: &mut CompactionReport,
+    ) -> Result<u64, MuObserveError> {
+        let conn = store.lock_conn()?;
+        let count_sql = format!("SELECT COUNT(*) FROM {table} WHERE {ts_col} < ?1");
+        let eligible: i64 = conn.query_row(&count_sql, params![slice_cutoff_nano], |r| r.get(0))?;
+        if eligible <= 0 {
+            return Ok(0);
+        }
+
+        let min_max_sql = format!(
+            "SELECT COALESCE(MIN({ts_col}), ?1), COALESCE(MAX({ts_col}), ?1) FROM {table} WHERE {ts_col} < ?1"
+        );
+        let (min_ts, max_ts): (i64, i64) =
+            conn.query_row(&min_max_sql, params![slice_cutoff_nano], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+
+        let dt = Utc.timestamp_nanos(min_ts);
+        let year = dt.year();
+        let month = dt.month();
+
+        let part_dir = self
+            .config
+            .parquet_root
+            .join(format!("signal={signal}"))
+            .join(format!("year={year:04}"))
+            .join(format!("month={month:02}"));
+        std::fs::create_dir_all(&part_dir)?;
+
+        let mut collision_seq = 0_u64;
+        let (suffix, target_file) = loop {
+            let suffix = if collision_seq == 0 {
+                format!("{slice_cutoff_nano}-{eligible}")
+            } else {
+                format!("{slice_cutoff_nano}-{eligible}-{collision_seq}")
+            };
+            let candidate = part_dir.join(format!("part-{suffix}.parquet"));
+            if !candidate.exists() {
+                break (suffix, candidate);
+            }
+            collision_seq += 1;
+        };
+        let escaped_target = escape_sql_literal(&target_file.to_string_lossy());
+
+        conn.execute_batch("BEGIN TRANSACTION;")?;
+        let copy_sql = format!(
+            "COPY (SELECT * FROM {table} WHERE {ts_col} < {slice_cutoff_nano}) \
+             TO '{escaped_target}' (FORMAT PARQUET, COMPRESSION ZSTD);"
+        );
+        if let Err(e) = conn.execute_batch(&copy_sql) {
+            let _ = conn.execute_batch("ROLLBACK;");
+            return Err(MuObserveError::DuckDb(e));
+        }
+
+        if signal == "logs" {
+            let byte_size = std::fs::metadata(&target_file)
+                .map(|m| m.len() as i64)
+                .unwrap_or(0);
+            let shard_id = format!("shard-logs-{suffix}");
+            let tier = resolve_cold_tier();
+            let storage_uri = target_file.to_string_lossy().to_string();
+
+            if let Err(e) = conn.execute(
+                r#"
+                INSERT OR REPLACE INTO log_shards_catalog (
+                    shard_id, tier, storage_uri, min_timestamp_ns, max_timestamp_ns, row_count, byte_size
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                "#,
+                params![
+                    shard_id,
+                    tier,
+                    storage_uri,
+                    min_ts,
+                    max_ts,
+                    eligible,
+                    byte_size
+                ],
+            ) {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(MuObserveError::DuckDb(e));
+            }
+
+            if let Err(e) = conn.execute(
+                "UPDATE log_inverted_index SET shard_id = ?1 WHERE shard_id = 'hot' AND timestamp_unix_nano < ?2",
+                params![shard_id, slice_cutoff_nano],
+            ) {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(MuObserveError::DuckDb(e));
+            }
+        }
+
+        let delete_sql = format!("DELETE FROM {table} WHERE {ts_col} < ?1");
+        if let Err(e) = conn.execute(&delete_sql, params![slice_cutoff_nano]) {
+            let _ = conn.execute_batch("ROLLBACK;");
+            return Err(MuObserveError::DuckDb(e));
+        }
+        conn.execute_batch("COMMIT;")?;
+
+        let exported_u64 = eligible as u64;
+        match signal {
+            "logs" => report.exported_logs += exported_u64,
+            "spans" => report.exported_spans += exported_u64,
+            "metrics" => report.exported_metrics += exported_u64,
+            "tests" => report.exported_tests += exported_u64,
+            "benchmarks" => report.exported_benchmarks += exported_u64,
+            _ => {}
+        }
+        report.parquet_files_written.push(target_file);
+        Ok(exported_u64)
+    }
+
     /// Enforces TTL on cold raw telemetry (`logs`, `spans`, `metrics`) older than `ttl_cutoff_unix_nano`
     /// while preserving `benchmarks` and `tests` indefinitely.
     pub fn enforce_cold_ttl(
+        &self,
+        store: &HotDuckDbStore,
+        ttl_cutoff_unix_nano: i64,
+    ) -> Result<u64, MuObserveError> {
+        let _compact_guard = store.lock_compaction()?;
+        self.enforce_cold_ttl_unlocked(store, ttl_cutoff_unix_nano)
+    }
+
+    fn enforce_cold_ttl_unlocked(
         &self,
         store: &HotDuckDbStore,
         ttl_cutoff_unix_nano: i64,
@@ -515,5 +644,110 @@ mod tests {
         assert_eq!(store.count_rows("log_shards_catalog").unwrap(), 0);
         assert_eq!(store.count_rows("v_logs").unwrap(), 1);
         assert_eq!(store.count_rows("v_benchmarks").unwrap(), 2);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_chunked_daily_slice_compaction_preserves_all_metrics() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("chunked.duckdb");
+        let parquet_root = dir.path().join("parquet");
+        let store =
+            HotDuckDbStore::open_exclusive(Some(&db_path), Some(&parquet_root)).expect("open db");
+
+        let day_ns = 86_400_i64 * 1_000_000_000_i64;
+        let base_ts = 1_760_000_000_000_000_000_i64;
+        let metrics: Vec<mu_observable_ipc::OtelMetricEntry> = (0..3)
+            .map(|d| mu_observable_ipc::OtelMetricEntry {
+                timestamp_unix_nano: base_ts + d * day_ns,
+                service_name: "mu-registry".into(),
+                node_id: "node-a".into(),
+                metric_name: "cpu_pct".into(),
+                metric_unit: "pct".into(),
+                value_f64: 10.0 + d as f64,
+                arch: "x86_64".into(),
+                cpu_cluster: None,
+                vlen_bits: None,
+                memlock_used_bytes: None,
+                memlock_limit_bytes: None,
+                trace_id: None,
+                span_id: None,
+                attributes_json: "{}".into(),
+            })
+            .collect();
+        store
+            .insert_metrics_batch(&metrics)
+            .expect("insert metrics");
+
+        let compactor = ParquetCompactor::new(CompactorConfig::new(&parquet_root));
+        let cutoff = base_ts + 3 * day_ns;
+        let report = compactor
+            .compact_before_with_chunk_threshold(&store, cutoff, 1)
+            .expect("chunked compact");
+
+        assert_eq!(report.exported_metrics, 3);
+        assert_eq!(report.parquet_files_written.len(), 3);
+        assert_eq!(store.count_rows("otel_metrics").unwrap(), 0);
+        assert_eq!(store.count_rows("v_metrics").unwrap(), 3);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_repeated_compaction_same_cutoff_and_count_avoids_overwrite() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("collision.duckdb");
+        let parquet_root = dir.path().join("parquet");
+        let store =
+            HotDuckDbStore::open_exclusive(Some(&db_path), Some(&parquet_root)).expect("open db");
+
+        let ts_1 = 1_760_000_000_000_000_000_i64;
+        let ts_2 = ts_1 + 1_000_000_000_i64;
+        let cutoff = ts_2 + 1_000_000_000_i64;
+
+        store
+            .insert_logs(&[OtelLogEntry {
+                timestamp_unix_nano: ts_1,
+                trace_id: "trace-1".into(),
+                span_id: "span-1".into(),
+                severity_number: 9,
+                severity_text: "INFO".into(),
+                service_name: "mu-registry".into(),
+                node_id: "node-a".into(),
+                body: "first aged log".into(),
+                attributes_json: "{}".into(),
+                job_id: None,
+                stage_id: None,
+            }])
+            .expect("insert log 1");
+
+        let compactor = ParquetCompactor::new(CompactorConfig::new(&parquet_root));
+        let r1 = compactor.compact_before(&store, cutoff).expect("compact 1");
+        assert_eq!(r1.exported_logs, 1);
+        assert_eq!(r1.parquet_files_written.len(), 1);
+
+        store
+            .insert_logs(&[OtelLogEntry {
+                timestamp_unix_nano: ts_2,
+                trace_id: "trace-2".into(),
+                span_id: "span-2".into(),
+                severity_number: 9,
+                severity_text: "INFO".into(),
+                service_name: "mu-registry".into(),
+                node_id: "node-a".into(),
+                body: "second aged log".into(),
+                attributes_json: "{}".into(),
+                job_id: None,
+                stage_id: None,
+            }])
+            .expect("insert log 2");
+
+        let r2 = compactor.compact_before(&store, cutoff).expect("compact 2");
+        assert_eq!(r2.exported_logs, 1);
+        assert_eq!(r2.parquet_files_written.len(), 1);
+        assert_ne!(r1.parquet_files_written[0], r2.parquet_files_written[0]);
+        assert!(r1.parquet_files_written[0].exists());
+        assert!(r2.parquet_files_written[0].exists());
+        assert_eq!(store.count_rows("v_logs").unwrap(), 2);
+        assert_eq!(store.count_rows("log_shards_catalog").unwrap(), 2);
     }
 }
