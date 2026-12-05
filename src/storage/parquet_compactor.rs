@@ -109,17 +109,19 @@ impl ParquetCompactor {
         store: &HotDuckDbStore,
         now_unix_nano: i64,
     ) -> Result<CompactionReport, MuObserveError> {
+        let _compact_guard = store.lock_compaction()?;
         let retention_ns = i64::from(self.config.hot_retention_days)
             .saturating_mul(86_400)
             .saturating_mul(1_000_000_000);
         let cutoff_unix_nano = now_unix_nano.saturating_sub(retention_ns);
-        let mut report = self.compact_before(store, cutoff_unix_nano)?;
+        let mut report =
+            self.compact_before_unlocked(store, cutoff_unix_nano, DEFAULT_COMPACT_CHUNK_THRESHOLD)?;
 
         let ttl_ns = i64::from(self.config.raw_telemetry_ttl_days)
             .saturating_mul(86_400)
             .saturating_mul(1_000_000_000);
         let ttl_cutoff_nano = now_unix_nano.saturating_sub(ttl_ns);
-        report.ttl_pruned_files = self.enforce_cold_ttl(store, ttl_cutoff_nano)?;
+        report.ttl_pruned_files = self.enforce_cold_ttl_unlocked(store, ttl_cutoff_nano)?;
 
         if self.config.max_store_bytes.is_some() || self.config.min_free_disk_bytes.is_some() {
             let max_store = self.config.max_store_bytes.unwrap_or(u64::MAX);
@@ -154,6 +156,16 @@ impl ParquetCompactor {
     }
 
     pub(crate) fn compact_before_with_chunk_threshold(
+        &self,
+        store: &HotDuckDbStore,
+        cutoff_unix_nano: i64,
+        chunk_threshold: i64,
+    ) -> Result<CompactionReport, MuObserveError> {
+        let _compact_guard = store.lock_compaction()?;
+        self.compact_before_unlocked(store, cutoff_unix_nano, chunk_threshold)
+    }
+
+    fn compact_before_unlocked(
         &self,
         store: &HotDuckDbStore,
         cutoff_unix_nano: i64,
@@ -283,8 +295,19 @@ impl ParquetCompactor {
             .join(format!("month={month:02}"));
         std::fs::create_dir_all(&part_dir)?;
 
-        let file_name = format!("part-{slice_cutoff_nano}-{eligible}.parquet");
-        let target_file = part_dir.join(&file_name);
+        let mut collision_seq = 0_u64;
+        let (suffix, target_file) = loop {
+            let suffix = if collision_seq == 0 {
+                format!("{slice_cutoff_nano}-{eligible}")
+            } else {
+                format!("{slice_cutoff_nano}-{eligible}-{collision_seq}")
+            };
+            let candidate = part_dir.join(format!("part-{suffix}.parquet"));
+            if !candidate.exists() {
+                break (suffix, candidate);
+            }
+            collision_seq += 1;
+        };
         let escaped_target = escape_sql_literal(&target_file.to_string_lossy());
 
         conn.execute_batch("BEGIN TRANSACTION;")?;
@@ -301,7 +324,7 @@ impl ParquetCompactor {
             let byte_size = std::fs::metadata(&target_file)
                 .map(|m| m.len() as i64)
                 .unwrap_or(0);
-            let shard_id = format!("shard-logs-{slice_cutoff_nano}-{eligible}");
+            let shard_id = format!("shard-logs-{suffix}");
             let tier = resolve_cold_tier();
             let storage_uri = target_file.to_string_lossy().to_string();
 
@@ -357,6 +380,15 @@ impl ParquetCompactor {
     /// Enforces TTL on cold raw telemetry (`logs`, `spans`, `metrics`) older than `ttl_cutoff_unix_nano`
     /// while preserving `benchmarks` and `tests` indefinitely.
     pub fn enforce_cold_ttl(
+        &self,
+        store: &HotDuckDbStore,
+        ttl_cutoff_unix_nano: i64,
+    ) -> Result<u64, MuObserveError> {
+        let _compact_guard = store.lock_compaction()?;
+        self.enforce_cold_ttl_unlocked(store, ttl_cutoff_unix_nano)
+    }
+
+    fn enforce_cold_ttl_unlocked(
         &self,
         store: &HotDuckDbStore,
         ttl_cutoff_unix_nano: i64,
@@ -657,5 +689,65 @@ mod tests {
         assert_eq!(report.parquet_files_written.len(), 3);
         assert_eq!(store.count_rows("otel_metrics").unwrap(), 0);
         assert_eq!(store.count_rows("v_metrics").unwrap(), 3);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_repeated_compaction_same_cutoff_and_count_avoids_overwrite() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("collision.duckdb");
+        let parquet_root = dir.path().join("parquet");
+        let store =
+            HotDuckDbStore::open_exclusive(Some(&db_path), Some(&parquet_root)).expect("open db");
+
+        let ts_1 = 1_760_000_000_000_000_000_i64;
+        let ts_2 = ts_1 + 1_000_000_000_i64;
+        let cutoff = ts_2 + 1_000_000_000_i64;
+
+        store
+            .insert_logs(&[OtelLogEntry {
+                timestamp_unix_nano: ts_1,
+                trace_id: "trace-1".into(),
+                span_id: "span-1".into(),
+                severity_number: 9,
+                severity_text: "INFO".into(),
+                service_name: "mu-registry".into(),
+                node_id: "node-a".into(),
+                body: "first aged log".into(),
+                attributes_json: "{}".into(),
+                job_id: None,
+                stage_id: None,
+            }])
+            .expect("insert log 1");
+
+        let compactor = ParquetCompactor::new(CompactorConfig::new(&parquet_root));
+        let r1 = compactor.compact_before(&store, cutoff).expect("compact 1");
+        assert_eq!(r1.exported_logs, 1);
+        assert_eq!(r1.parquet_files_written.len(), 1);
+
+        store
+            .insert_logs(&[OtelLogEntry {
+                timestamp_unix_nano: ts_2,
+                trace_id: "trace-2".into(),
+                span_id: "span-2".into(),
+                severity_number: 9,
+                severity_text: "INFO".into(),
+                service_name: "mu-registry".into(),
+                node_id: "node-a".into(),
+                body: "second aged log".into(),
+                attributes_json: "{}".into(),
+                job_id: None,
+                stage_id: None,
+            }])
+            .expect("insert log 2");
+
+        let r2 = compactor.compact_before(&store, cutoff).expect("compact 2");
+        assert_eq!(r2.exported_logs, 1);
+        assert_eq!(r2.parquet_files_written.len(), 1);
+        assert_ne!(r1.parquet_files_written[0], r2.parquet_files_written[0]);
+        assert!(r1.parquet_files_written[0].exists());
+        assert!(r2.parquet_files_written[0].exists());
+        assert_eq!(store.count_rows("v_logs").unwrap(), 2);
+        assert_eq!(store.count_rows("log_shards_catalog").unwrap(), 2);
     }
 }

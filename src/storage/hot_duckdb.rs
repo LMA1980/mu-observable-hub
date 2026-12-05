@@ -757,6 +757,7 @@ pub struct HotDuckDbStore {
     event_tx: tokio::sync::broadcast::Sender<String>,
     problem_cards_cache: Arc<Mutex<ProblemCardsCacheState>>,
     problem_cards_flight_lock: Arc<Mutex<()>>,
+    compaction_lock: Arc<Mutex<()>>,
     _snapshot_guard: Option<Arc<SnapshotCleanupGuard>>,
 }
 
@@ -854,6 +855,7 @@ impl HotDuckDbStore {
             event_tx,
             problem_cards_cache: Arc::new(Mutex::new(ProblemCardsCacheState::default())),
             problem_cards_flight_lock: Arc::new(Mutex::new(())),
+            compaction_lock: Arc::new(Mutex::new(())),
             _snapshot_guard: snapshot_guard,
         };
         store.init_schema()?;
@@ -871,6 +873,16 @@ impl HotDuckDbStore {
         self.conn
             .lock()
             .map_err(|_| MuObserveError::LockPoisoned("HotDuckDbStore connection mutex".into()))
+    }
+
+    /// Acquires the single-flight compaction mutex so multi-slice compaction and TTL passes
+    /// cannot interleave across periodic serve-mode runs and explicit admin triggers.
+    ///
+    /// Lock ordering invariant: always acquire `compaction_lock` before `lock_conn`.
+    pub(crate) fn lock_compaction(&self) -> Result<MutexGuard<'_, ()>, MuObserveError> {
+        self.compaction_lock
+            .lock()
+            .map_err(|_| MuObserveError::LockPoisoned("HotDuckDbStore compaction mutex".into()))
     }
 
     /// Returns `true` when the underlying DuckDB connection mutex is unpoisoned.

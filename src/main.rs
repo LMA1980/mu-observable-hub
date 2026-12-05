@@ -67,6 +67,12 @@ fn main() {
         let db_path = resolve_db_path(None, true).expect("resolved database path");
         let parquet_root =
             resolve_parquet_root(None, Some(&db_path), true).expect("resolved parquet root");
+        std::fs::create_dir_all(&parquet_root).unwrap_or_else(|e| {
+            panic!(
+                "failed to create parquet_root directory '{}': {e}",
+                parquet_root.display()
+            )
+        });
 
         let store = HotDuckDbStore::open_exclusive(Some(&db_path), Some(&parquet_root))
             .expect("failed to open exclusive HotDuckDbStore");

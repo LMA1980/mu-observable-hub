@@ -328,8 +328,11 @@ pub fn resolve_compactor_config_from_env(parquet_root: PathBuf) -> crate::storag
 
     let raw_ttl_days = non_empty_env_first(&[
         "MU_OBSERVABLE_HUB_RAW_TTL_DAYS",
+        "MU_OBSERVABLE_HUB_RAW_TELEMETRY_TTL_DAYS",
         "MU_OBSERVABLE_RAW_TTL_DAYS",
+        "MU_OBSERVABLE_RAW_TELEMETRY_TTL_DAYS",
         "MUOBSERVE_RAW_TTL_DAYS",
+        "MUOBSERVE_RAW_TELEMETRY_TTL_DAYS",
     ])
     .and_then(|v| v.parse::<u32>().ok())
     .map(|d| d.clamp(30, 90))

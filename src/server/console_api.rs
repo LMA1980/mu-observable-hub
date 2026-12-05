@@ -511,7 +511,7 @@ pub fn build_console_api_router_with_state(state: ConsoleApiState) -> Router {
     router = mount_console_routes(
         router,
         &["/api/v1/admin/compact"],
-        post(handle_post_admin_compact),
+        post(handle_post_admin_compact).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
     );
 
     router.fallback(handle_ingress_fallback).with_state(state)
@@ -545,15 +545,24 @@ async fn handle_post_admin_compact(
     State(store): State<HotDuckDbStore>,
     State(auth): State<Arc<dyn ObsAuthVerifier>>,
     headers: HeaderMap,
-    payload: Option<Json<AdminCompactRequest>>,
+    body: axum::body::Bytes,
 ) -> Response {
-    if let Err(resp) =
-        authorize_request_async(&auth, &headers, ObsPermission::PlatformMaintenanceWrite).await
-    {
-        return *resp;
-    }
+    let auth_ctx =
+        match authorize_request_async(&auth, &headers, ObsPermission::PlatformMaintenanceWrite)
+            .await
+        {
+            Ok(ctx) => ctx,
+            Err(resp) => return *resp,
+        };
 
-    let req = payload.map(|Json(v)| v).unwrap_or_default();
+    let req: AdminCompactRequest = if body.iter().all(u8::is_ascii_whitespace) {
+        AdminCompactRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(parsed) => parsed,
+            Err(err) => return json_error_response(StatusCode::BAD_REQUEST, &err.to_string()),
+        }
+    };
     let Some(parquet_root) = store
         .parquet_root()
         .map(Path::to_path_buf)
@@ -566,7 +575,7 @@ async fn handle_post_admin_compact(
     };
 
     let mut cfg = crate::config::resolve_compactor_config_from_env(parquet_root);
-    if let Some(days) = req.hot_retention_days.filter(|&d| d > 0) {
+    if let Some(days) = req.hot_retention_days {
         cfg = cfg.with_hot_retention_days(days);
     }
     if let Some(ttl_days) = req.raw_telemetry_ttl_days {
@@ -585,12 +594,18 @@ async fn handle_post_admin_compact(
             .saturating_mul(1_000_000)
     });
 
+    let redactor = PrivacyRedactor::for_unredacted_read(auth_ctx.has_unredacted_read());
     match tokio::task::spawn_blocking(move || {
         crate::storage::ParquetCompactor::new(cfg).compact_at_now(&store, now_ns)
     })
     .await
     {
-        Ok(Ok(report)) => no_store_json(StatusCode::OK, &report),
+        Ok(Ok(mut report)) => {
+            for path in &mut report.parquet_files_written {
+                *path = std::path::PathBuf::from(redactor.redact_str(&path.to_string_lossy()));
+            }
+            no_store_json(StatusCode::OK, &report)
+        }
         Ok(Err(e)) => json_error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         Err(e) => json_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -3593,6 +3608,37 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Malformed JSON and unknown fields fail closed with 400 Bad Request
+        let bad_json_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/admin/compact")
+                    .header(header::AUTHORIZATION, "Bearer test-compact-op-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{bad"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_json_resp.status(), StatusCode::BAD_REQUEST);
+
+        let unknown_field_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/admin/compact")
+                    .header(header::AUTHORIZATION, "Bearer test-compact-op-token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"unknown":1}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unknown_field_resp.status(), StatusCode::BAD_REQUEST);
 
         // Authenticated operator bearer token triggers compaction and returns 200 OK
         let ok_resp = app
