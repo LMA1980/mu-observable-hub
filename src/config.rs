@@ -281,6 +281,103 @@ pub fn resolve_tls_paths() -> (PathBuf, PathBuf, PathBuf) {
     (ca_path, cert_path, key_path)
 }
 
+/// Default periodic background compaction cadence in seconds (`3600` = 1 hour).
+pub const DEFAULT_COMPACT_INTERVAL_SECS: u64 = 3600;
+/// Default initial delay in seconds before the first background compaction pass in `--serve` mode (`15`).
+pub const DEFAULT_COMPACT_STARTUP_DELAY_SECS: u64 = 15;
+
+/// Resolves `(interval_secs, startup_delay_secs)` for in-process `ParquetCompactor` scheduling.
+///
+/// Setting `MU_OBSERVABLE_HUB_COMPACT_INTERVAL_SECS=0` (or `MU_OBSERVABLE_*` / `MUOBSERVE_*`)
+/// disables periodic compaction.
+#[must_use]
+pub fn resolve_compact_schedule_secs() -> (u64, u64) {
+    let interval_secs = non_empty_env_first(&[
+        "MU_OBSERVABLE_HUB_COMPACT_INTERVAL_SECS",
+        "MU_OBSERVABLE_COMPACT_INTERVAL_SECS",
+        "MUOBSERVE_COMPACT_INTERVAL_SECS",
+    ])
+    .and_then(|v| v.parse::<u64>().ok())
+    .map(|s| if s == 0 { 0 } else { s.clamp(10, 86_400) })
+    .unwrap_or(DEFAULT_COMPACT_INTERVAL_SECS);
+
+    let startup_delay_secs = non_empty_env_first(&[
+        "MU_OBSERVABLE_HUB_COMPACT_STARTUP_DELAY_SECS",
+        "MU_OBSERVABLE_COMPACT_STARTUP_DELAY_SECS",
+        "MUOBSERVE_COMPACT_STARTUP_DELAY_SECS",
+    ])
+    .and_then(|v| v.parse::<u64>().ok())
+    .map(|s| s.min(3600))
+    .unwrap_or(DEFAULT_COMPACT_STARTUP_DELAY_SECS);
+
+    (interval_secs, startup_delay_secs)
+}
+
+/// Builds a [`crate::storage::CompactorConfig`] from environment overrides (`*_HOT_RETENTION_DAYS`,
+/// `*_RAW_TTL_DAYS`, `*_MAX_STORE_BYTES`, `*_MIN_FREE_DISK_BYTES`) rooted at `parquet_root`.
+#[must_use]
+pub fn resolve_compactor_config_from_env(parquet_root: PathBuf) -> crate::storage::CompactorConfig {
+    let hot_retention_days = non_empty_env_first(&[
+        "MU_OBSERVABLE_HUB_HOT_RETENTION_DAYS",
+        "MU_OBSERVABLE_HOT_RETENTION_DAYS",
+        "MUOBSERVE_HOT_RETENTION_DAYS",
+    ])
+    .and_then(|v| v.parse::<u32>().ok())
+    .filter(|&d| d > 0)
+    .unwrap_or(crate::DEFAULT_HOT_RETENTION_DAYS);
+
+    let raw_ttl_days = non_empty_env_first(&[
+        "MU_OBSERVABLE_HUB_RAW_TTL_DAYS",
+        "MU_OBSERVABLE_RAW_TTL_DAYS",
+        "MUOBSERVE_RAW_TTL_DAYS",
+    ])
+    .and_then(|v| v.parse::<u32>().ok())
+    .map(|d| d.clamp(30, 90))
+    .unwrap_or(60);
+
+    let mut cfg = crate::storage::CompactorConfig::new(parquet_root)
+        .with_hot_retention_days(hot_retention_days)
+        .with_raw_telemetry_ttl_days(raw_ttl_days);
+
+    if let Some(max_bytes) = non_empty_env_first(&[
+        "MU_OBSERVABLE_HUB_MAX_STORE_BYTES",
+        "MU_OBSERVABLE_MAX_STORE_BYTES",
+        "MUOBSERVE_MAX_STORE_BYTES",
+    ])
+    .and_then(|v| v.parse::<u64>().ok())
+    {
+        cfg = cfg.with_max_store_bytes(max_bytes);
+    }
+
+    if let Some(min_free) = non_empty_env_first(&[
+        "MU_OBSERVABLE_HUB_MIN_FREE_DISK_BYTES",
+        "MU_OBSERVABLE_MIN_FREE_DISK_BYTES",
+        "MUOBSERVE_MIN_FREE_DISK_BYTES",
+    ])
+    .and_then(|v| v.parse::<u64>().ok())
+    {
+        cfg = cfg.with_min_free_disk_bytes(min_free);
+    }
+
+    cfg
+}
+
+/// Resolves the optional operator bearer token from canonical and legacy env/file pairs.
+#[must_use]
+pub fn resolve_operator_token() -> Option<String> {
+    resolve_secret_env_pairs(&[
+        (
+            "MU_OBSERVABLE_HUB_OPERATOR_TOKEN",
+            "MU_OBSERVABLE_HUB_OPERATOR_TOKEN_FILE",
+        ),
+        (
+            "MU_OBSERVABLE_OPERATOR_TOKEN",
+            "MU_OBSERVABLE_OPERATOR_TOKEN_FILE",
+        ),
+        ("MUOBSERVE_OPERATOR_TOKEN", "MUOBSERVE_OPERATOR_TOKEN_FILE"),
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -508,6 +508,11 @@ pub fn build_console_api_router_with_state(state: ConsoleApiState) -> Router {
         ],
         get(handle_get_monitoring_exclusions).put(handle_put_monitoring_exclusions),
     );
+    router = mount_console_routes(
+        router,
+        &["/api/v1/admin/compact"],
+        post(handle_post_admin_compact),
+    );
 
     router.fallback(handle_ingress_fallback).with_state(state)
 }
@@ -524,6 +529,73 @@ async fn handle_get_health(State(store): State<HotDuckDbStore>) -> Response {
             }),
         ),
         Err(e) => json_error_response(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct AdminCompactRequest {
+    hot_retention_days: Option<u32>,
+    raw_telemetry_ttl_days: Option<u32>,
+    max_store_bytes: Option<u64>,
+    min_free_disk_bytes: Option<u64>,
+}
+
+async fn handle_post_admin_compact(
+    State(store): State<HotDuckDbStore>,
+    State(auth): State<Arc<dyn ObsAuthVerifier>>,
+    headers: HeaderMap,
+    payload: Option<Json<AdminCompactRequest>>,
+) -> Response {
+    if let Err(resp) =
+        authorize_request_async(&auth, &headers, ObsPermission::PlatformMaintenanceWrite).await
+    {
+        return *resp;
+    }
+
+    let req = payload.map(|Json(v)| v).unwrap_or_default();
+    let Some(parquet_root) = store
+        .parquet_root()
+        .map(Path::to_path_buf)
+        .or_else(|| crate::config::resolve_parquet_root(None, store.db_path(), false))
+    else {
+        return json_error_response(
+            StatusCode::BAD_REQUEST,
+            "Compaction requires a configured parquet_root directory",
+        );
+    };
+
+    let mut cfg = crate::config::resolve_compactor_config_from_env(parquet_root);
+    if let Some(days) = req.hot_retention_days.filter(|&d| d > 0) {
+        cfg = cfg.with_hot_retention_days(days);
+    }
+    if let Some(ttl_days) = req.raw_telemetry_ttl_days {
+        cfg = cfg.with_raw_telemetry_ttl_days(ttl_days.clamp(30, 90));
+    }
+    if let Some(max_bytes) = req.max_store_bytes {
+        cfg = cfg.with_max_store_bytes(max_bytes);
+    }
+    if let Some(min_free) = req.min_free_disk_bytes {
+        cfg = cfg.with_min_free_disk_bytes(min_free);
+    }
+
+    let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_else(|| {
+        chrono::Utc::now()
+            .timestamp_millis()
+            .saturating_mul(1_000_000)
+    });
+
+    match tokio::task::spawn_blocking(move || {
+        crate::storage::ParquetCompactor::new(cfg).compact_at_now(&store, now_ns)
+    })
+    .await
+    {
+        Ok(Ok(report)) => no_store_json(StatusCode::OK, &report),
+        Ok(Err(e)) => json_error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Err(e) => json_error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("Admin compaction task failed: {e}"),
+        ),
     }
 }
 
@@ -3463,5 +3535,82 @@ mod tests {
             serde_json::from_slice(&facets_resp.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
         assert_eq!(facets.total_count, 600);
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn test_admin_compact_endpoint_auth_and_execution() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use mu_observable_ipc::OtelMetricEntry;
+        use tempfile::tempdir;
+        use tower::ServiceExt;
+
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("admin-compact.duckdb");
+        let parquet_root = dir.path().join("parquet");
+        let store =
+            HotDuckDbStore::open_exclusive(Some(&db_path), Some(&parquet_root)).expect("open db");
+
+        let old_ts = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            - 10 * 86_400 * 1_000_000_000;
+        store
+            .insert_metrics_batch(&[OtelMetricEntry {
+                timestamp_unix_nano: old_ts,
+                service_name: "mu-registry".into(),
+                node_id: "node-a".into(),
+                metric_name: "cpu_pct".into(),
+                metric_unit: "pct".into(),
+                value_f64: 12.5,
+                arch: "x86_64".into(),
+                cpu_cluster: None,
+                vlen_bits: None,
+                memlock_used_bytes: None,
+                memlock_limit_bytes: None,
+                trace_id: None,
+                span_id: None,
+                attributes_json: "{}".into(),
+            }])
+            .expect("insert old metric");
+
+        let ingress = IngressEngine::new(store.clone(), "node-a".to_string());
+        let verifier = MuAuthFolioVerifier::locked_down(None);
+        verifier.set_service_token_for_test(Some("test-compact-op-token"));
+        let verifier = Arc::new(verifier);
+        let app = build_console_api_router_with_auth(store.clone(), ingress, verifier);
+
+        // Unauthenticated POST fails closed with 401
+        let unauth_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/admin/compact")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Authenticated operator bearer token triggers compaction and returns 200 OK
+        let ok_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/admin/compact")
+                    .header(header::AUTHORIZATION, "Bearer test-compact-op-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let body = ok_resp.into_body().collect().await.unwrap().to_bytes();
+        let report: crate::storage::CompactionReport = serde_json::from_slice(&body).unwrap();
+        assert_eq!(report.exported_metrics, 1);
+        assert_eq!(store.count_rows("otel_metrics").unwrap(), 0);
+        assert_eq!(store.count_rows("v_metrics").unwrap(), 1);
     }
 }

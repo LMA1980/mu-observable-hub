@@ -728,6 +728,16 @@ struct ProblemCardsCacheState {
     entries: HashMap<(u64, bool, u64, u64), CachedProblemCards>,
 }
 
+struct SnapshotCleanupGuard(Vec<PathBuf>);
+
+impl Drop for SnapshotCleanupGuard {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// Parameterized Hot DuckDB storage engine (`hot.duckdb`) hosting the 7-day OTEL telemetry
 /// tables (`otel_logs`, `otel_spans`, `otel_metrics`), the OpenSearch-style inverted token
 /// index (`log_inverted_index`) and tiered cold shard catalog (`log_shards_catalog`), granular
@@ -747,16 +757,39 @@ pub struct HotDuckDbStore {
     event_tx: tokio::sync::broadcast::Sender<String>,
     problem_cards_cache: Arc<Mutex<ProblemCardsCacheState>>,
     problem_cards_flight_lock: Arc<Mutex<()>>,
+    _snapshot_guard: Option<Arc<SnapshotCleanupGuard>>,
 }
 
 impl HotDuckDbStore {
     /// Opens a file-backed `HotDuckDbStore` at `db_path` (or in-memory if `None`) and initializes
     /// all canonical tables, bounded DuckDB resource pragmas, and analytical views.
+    ///
+    /// When `db_path` is locked by another writer (e.g., an active `--serve` daemon), falls back
+    /// to an ephemeral read-only snapshot copy that is automatically removed when all clones of
+    /// the returned store are dropped.
     pub fn open(
         db_path: Option<&Path>,
         parquet_root: Option<&Path>,
     ) -> Result<Self, MuObserveError> {
-        let conn = match db_path {
+        Self::open_with_mode(db_path, parquet_root, true)
+    }
+
+    /// Opens a file-backed `HotDuckDbStore` exclusively without falling back to a temporary
+    /// `/tmp` snapshot copy. Mutating daemons and commands (`--serve`, `compact`,
+    /// `migrate-actionrunner`) must use this constructor so writes never land on an ephemeral copy.
+    pub fn open_exclusive(
+        db_path: Option<&Path>,
+        parquet_root: Option<&Path>,
+    ) -> Result<Self, MuObserveError> {
+        Self::open_with_mode(db_path, parquet_root, false)
+    }
+
+    fn open_with_mode(
+        db_path: Option<&Path>,
+        parquet_root: Option<&Path>,
+        allow_ro_snapshot: bool,
+    ) -> Result<Self, MuObserveError> {
+        let (conn, snapshot_guard) = match db_path {
             Some(p) => {
                 if let Some(parent) = p.parent() {
                     if !parent.as_os_str().is_empty() {
@@ -764,25 +797,38 @@ impl HotDuckDbStore {
                     }
                 }
                 match Connection::open(p) {
-                    Ok(c) => c,
-                    Err(e) if p.exists() => {
+                    Ok(c) => (c, None),
+                    Err(e) if allow_ro_snapshot && p.exists() => {
                         let snap = std::env::temp_dir().join(format!(
                             "muobserve-ro-{}-{}.duckdb",
                             std::process::id(),
                             chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
                         ));
                         std::fs::copy(p, &snap)?;
+                        let mut cleanup_paths = vec![snap.clone()];
                         let wal_src = PathBuf::from(format!("{}.wal", p.display()));
+                        let wal_dst = PathBuf::from(format!("{}.wal", snap.display()));
                         if wal_src.exists() {
-                            let wal_dst = PathBuf::from(format!("{}.wal", snap.display()));
-                            let _ = std::fs::copy(&wal_src, &wal_dst);
+                            if std::fs::copy(&wal_src, &wal_dst).is_ok() {
+                                cleanup_paths.push(wal_dst.clone());
+                            }
+                        } else {
+                            cleanup_paths.push(wal_dst.clone());
                         }
-                        Connection::open(&snap).map_err(|_| e)?
+                        match Connection::open(&snap) {
+                            Ok(c) => (c, Some(Arc::new(SnapshotCleanupGuard(cleanup_paths)))),
+                            Err(_) => {
+                                for path in &cleanup_paths {
+                                    let _ = std::fs::remove_file(path);
+                                }
+                                return Err(e.into());
+                            }
+                        }
                     }
                     Err(e) => return Err(e.into()),
                 }
             }
-            None => Connection::open_in_memory()?,
+            None => (Connection::open_in_memory()?, None),
         };
 
         let flush_interval_ms = crate::config::non_empty_env_first(&[
@@ -808,6 +854,7 @@ impl HotDuckDbStore {
             event_tx,
             problem_cards_cache: Arc::new(Mutex::new(ProblemCardsCacheState::default())),
             problem_cards_flight_lock: Arc::new(Mutex::new(())),
+            _snapshot_guard: snapshot_guard,
         };
         store.init_schema()?;
         store.refresh_views()?;
@@ -1045,6 +1092,7 @@ impl HotDuckDbStore {
                 ALTER TABLE otel_logs ADD COLUMN IF NOT EXISTS dedup_hash UBIGINT DEFAULT 0;
                 CREATE INDEX IF NOT EXISTS idx_otel_logs_dedup ON otel_logs (dedup_hash);
                 CREATE INDEX IF NOT EXISTS idx_otel_logs_job_line ON otel_logs (job_id, line_no, timestamp_unix_nano);
+                CREATE INDEX IF NOT EXISTS idx_otel_logs_ts ON otel_logs (timestamp_unix_nano);
 
                 CREATE TABLE IF NOT EXISTS log_inverted_index (
                     token VARCHAR NOT NULL,
@@ -1083,6 +1131,7 @@ impl HotDuckDbStore {
                     status_message VARCHAR,
                     attributes_json VARCHAR NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS idx_otel_spans_start_ts ON otel_spans (start_time_unix_nano);
 
                 CREATE TABLE IF NOT EXISTS otel_metrics (
                     timestamp_unix_nano BIGINT NOT NULL,
@@ -1100,6 +1149,7 @@ impl HotDuckDbStore {
                     span_id VARCHAR,
                     attributes_json VARCHAR NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS idx_otel_metrics_ts ON otel_metrics (timestamp_unix_nano);
 
                 CREATE TABLE IF NOT EXISTS test_case_runs (
                     job_id VARCHAR NOT NULL,
@@ -2130,16 +2180,16 @@ impl HotDuckDbStore {
             .saturating_add(span_rows.max(0) as u64)
             .saturating_add(metric_rows.max(0) as u64);
 
-        // DuckDB's minimum empty database file allocation on disk is ~256-512 KB and does not
-        // shrink on DELETE; count file growth above the 512 KB baseline header when hot/cold
-        // records exist so small byte-budget thresholds work deterministically in both
-        // in-memory and file-backed stores.
+        // DuckDB's block allocator writes catalog and ART index root blocks (~5 MiB after
+        // CHECKPOINT) that do not shrink on DELETE; count file growth above an 8 MiB baseline
+        // when hot/cold records exist so small byte-budget thresholds work deterministically in
+        // both in-memory and file-backed stores.
         let db_file_bytes = if total_hot_rows > 0 || cold_shard_bytes > 0 {
             self.db_path
                 .as_deref()
                 .and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()))
                 .unwrap_or(0)
-                .saturating_sub(512 * 1024)
+                .saturating_sub(8 * 1024 * 1024)
         } else {
             0
         };
@@ -4433,5 +4483,84 @@ mod tests {
             .expect("svc candidate hashes")
             .expect("non-empty token");
         assert_eq!(svc_hashes.len(), 1);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn helper_child_probe_locked_duckdb() {
+        let Ok(locked_path) = std::env::var("MUOBSERVE_TEST_LOCKED_DB_PATH") else {
+            return;
+        };
+        let p = Path::new(&locked_path);
+        let excl_res = HotDuckDbStore::open_exclusive(Some(p), None);
+        assert!(
+            excl_res.is_err(),
+            "open_exclusive must fail closed across processes when DB file is locked"
+        );
+
+        let ro_store = HotDuckDbStore::open(Some(p), None).expect("ro snapshot fallback");
+        assert_eq!(ro_store.count_rows("otel_logs").unwrap(), 0);
+
+        let pid_prefix = format!("muobserve-ro-{}-", std::process::id());
+        let has_live_snapshot = std::fs::read_dir(std::env::temp_dir())
+            .expect("read temp_dir")
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().starts_with(&pid_prefix));
+        assert!(
+            has_live_snapshot,
+            "expected ephemeral snapshot matching prefix {pid_prefix}"
+        );
+
+        drop(ro_store);
+
+        let remaining: Vec<String> = std::fs::read_dir(std::env::temp_dir())
+            .expect("read temp_dir")
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(&pid_prefix))
+            .collect();
+        assert!(
+            remaining.is_empty(),
+            "SnapshotCleanupGuard leaked ephemeral files on Drop: {remaining:?}"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_open_exclusive_fails_closed_on_locked_db_and_snapshot_guard_cleans_up() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("locked.duckdb");
+        let _holder = HotDuckDbStore::open_exclusive(Some(&db_path), None).expect("open holder");
+
+        // DuckDB enforces OS file locks across processes; verify open_exclusive fails closed in a
+        // child process while HotDuckDbStore::open falls back to a snapshot that cleans up on Drop.
+        let exe = std::env::current_exe().expect("current test binary");
+        let output = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("storage::hot_duckdb::tests::helper_child_probe_locked_duckdb")
+            .arg("--nocapture")
+            .env("MUOBSERVE_TEST_LOCKED_DB_PATH", &db_path)
+            .output()
+            .expect("spawn child lock probe");
+        assert!(
+            output.status.success(),
+            "child lock probe failed (status={:?}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        // SnapshotCleanupGuard removes ephemeral snapshot and .wal files on Drop.
+        let snap = dir.path().join("ephemeral-snap.duckdb");
+        let wal = dir.path().join("ephemeral-snap.duckdb.wal");
+        std::fs::write(&snap, b"snap").unwrap();
+        std::fs::write(&wal, b"wal").unwrap();
+        {
+            let _guard = SnapshotCleanupGuard(vec![snap.clone(), wal.clone()]);
+            assert!(snap.exists());
+            assert!(wal.exists());
+        }
+        assert!(!snap.exists(), "snapshot file must be deleted on Drop");
+        assert!(!wal.exists(), "snapshot wal file must be deleted on Drop");
     }
 }

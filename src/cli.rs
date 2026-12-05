@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::analytics::{evaluate_canary_slo, evaluate_regression_gate};
-use crate::config::{non_empty_env_first, resolve_parquet_root};
+use crate::config::{
+    non_empty_env_first, resolve_db_path, resolve_operator_token, resolve_parquet_root,
+};
 use crate::error::MuObserveError;
 use crate::mcp::McpServer;
 use crate::sql_guard::{execute_guarded_sql, DEFAULT_SQL_MAX_ROWS, DEFAULT_SQL_TIMEOUT_MS};
@@ -563,6 +565,123 @@ pub fn execute_cli_command(
             Ok(serde_json::to_value(res)?)
         }
     }
+}
+
+/// Opens the appropriate exclusive (mutating) or snapshot-capable (read-only) [`HotDuckDbStore`]
+/// for `cmd` and executes it, delegating `compact` over loopback HTTP when the database is locked
+/// and an operator bearer token is configured.
+pub fn execute_cli_from_paths(
+    cli_db_path: Option<&Path>,
+    cmd: &CliCommand,
+) -> Result<Value, MuObserveError> {
+    let cli_parquet_root = match cmd {
+        CliCommand::Compact { parquet_root, .. } => parquet_root.as_deref(),
+        _ => None,
+    };
+    let db_path = resolve_db_path(cli_db_path, false);
+    let parquet_root = resolve_parquet_root(cli_parquet_root, db_path.as_deref(), false);
+    let is_mutating = matches!(
+        cmd,
+        CliCommand::Compact { .. } | CliCommand::MigrateActionRunner { .. }
+    );
+
+    if is_mutating {
+        match HotDuckDbStore::open_exclusive(db_path.as_deref(), parquet_root.as_deref()) {
+            Ok(store) => execute_cli_command(&store, cmd),
+            Err(open_err) => {
+                if let CliCommand::Compact {
+                    hot_retention_days,
+                    raw_telemetry_ttl_days,
+                    max_store_bytes,
+                    min_free_disk_bytes,
+                    ..
+                } = cmd
+                {
+                    if let Some(token) = resolve_operator_token() {
+                        return trigger_loopback_admin_compact(
+                            &token,
+                            *hot_retention_days,
+                            *raw_telemetry_ttl_days,
+                            *max_store_bytes,
+                            *min_free_disk_bytes,
+                        );
+                    }
+                    return Err(MuObserveError::Validation(format!(
+                        "Cannot open DuckDB exclusively for compaction ({open_err}); \
+                         when mu-observable-hub --serve is running, configure \
+                         MU_OBSERVABLE_HUB_OPERATOR_TOKEN[_FILE] to delegate via \
+                         POST /api/v1/admin/compact or rely on in-process periodic compaction"
+                    )));
+                }
+                Err(open_err)
+            }
+        }
+    } else {
+        let store = HotDuckDbStore::open(db_path.as_deref(), parquet_root.as_deref())?;
+        execute_cli_command(&store, cmd)
+    }
+}
+
+fn trigger_loopback_admin_compact(
+    bearer_token: &str,
+    hot_retention_days: u32,
+    raw_telemetry_ttl_days: u32,
+    max_store_bytes: Option<u64>,
+    min_free_disk_bytes: Option<u64>,
+) -> Result<Value, MuObserveError> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let addr = non_empty_env_first(&[
+        "MU_OBSERVABLE_HUB_MCP_HTTP_ADDR",
+        "MU_OBSERVABLE_MCP_HTTP_ADDR",
+        "MUOBSERVE_MCP_HTTP_ADDR",
+    ])
+    .unwrap_or_else(|| "127.0.0.1:9480".to_string());
+    let connect_addr = if addr.starts_with("0.0.0.0:") {
+        addr.replacen("0.0.0.0:", "127.0.0.1:", 1)
+    } else {
+        addr
+    };
+
+    let body = serde_json::to_string(&json!({
+        "hot_retention_days": hot_retention_days,
+        "raw_telemetry_ttl_days": raw_telemetry_ttl_days,
+        "max_store_bytes": max_store_bytes,
+        "min_free_disk_bytes": min_free_disk_bytes,
+    }))?;
+
+    let mut stream = TcpStream::connect(&connect_addr)?;
+    stream.set_read_timeout(Some(Duration::from_secs(300)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+
+    let req = format!(
+        "POST /api/v1/admin/compact HTTP/1.1\r\n\
+         Host: {connect_addr}\r\n\
+         Authorization: Bearer {bearer_token}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n\
+         {body}",
+        body.len()
+    );
+    stream.write_all(req.as_bytes())?;
+    stream.flush()?;
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw)?;
+    let resp_str = String::from_utf8_lossy(&raw);
+    let (head, resp_body) = resp_str.split_once("\r\n\r\n").ok_or_else(|| {
+        MuObserveError::Validation("Invalid HTTP response from /api/v1/admin/compact".into())
+    })?;
+    let status_line = head.lines().next().unwrap_or("");
+    if !status_line.contains(" 200 ") {
+        return Err(MuObserveError::Validation(format!(
+            "Loopback /api/v1/admin/compact returned '{status_line}': {}",
+            resp_body.trim()
+        )));
+    }
+    Ok(serde_json::from_str(resp_body.trim())?)
 }
 
 #[cfg(test)]

@@ -9,6 +9,8 @@ User=mu-observable-hub
 Group=mu-observable-hub
 WorkingDirectory=/var/lib/mu-observable-hub
 EnvironmentFile=-/etc/mu-observable-hub/hub.env
+# Delegates via POST /api/v1/admin/compact when --serve holds the exclusive DB lock
+# (requires MU_OBSERVABLE_HUB_OPERATOR_TOKEN_FILE in hub.env), or compacts directly offline.
 ExecStart=/usr/local/bin/mu-observable-hub-cli compact --db /var/lib/mu-observable-hub/hot.duckdb --parquet-root /var/lib/mu-observable-hub/parquet
 
 NoNewPrivileges=yes
