@@ -4,12 +4,14 @@ use std::time::Duration;
 use duckdb::Connection;
 use mu_observable_ipc::{
     CanarySloAssertionRequest, CentralBranchSnapshot, CentralJobRecord, CentralSubmoduleSnapshot,
-    RegressionGateRequest,
+    QoeCanaryThresholds, QoeSloAssertionRequest, RegressionGateRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::analytics::{evaluate_canary_slo, evaluate_regression_gate};
+use crate::analytics::{
+    analyze_ux_friction, evaluate_canary_slo, evaluate_qoe_slo, evaluate_regression_gate,
+};
 use crate::config::{
     non_empty_env_first, resolve_db_path, resolve_operator_token, resolve_parquet_root,
 };
@@ -58,6 +60,16 @@ pub enum CliCommand {
         bake_window_secs: u64,
         max_error_logs: u32,
         max_p99_latency_ms: f64,
+        min_mos: Option<f64>,
+        max_lpips: Option<f64>,
+        max_p95_inp_ms: Option<f64>,
+        max_stall_ratio: Option<f64>,
+        min_sample_count: u32,
+    },
+    UxFriction {
+        service_name: Option<String>,
+        window_secs: u64,
+        max_hotspots: usize,
     },
     Sql {
         query: String,
@@ -336,9 +348,9 @@ pub fn parse_cli_args(args: &[String]) -> Result<(Option<PathBuf>, CliCommand), 
                 })?;
             CliCommand::Traces { trace_id }
         }
-        "slo" => {
+        "slo" | "qoe-slo" => {
             let service_name = find_flag_value(&rest, "--service").ok_or_else(|| {
-                MuObserveError::Validation("slo requires --service <service_name>".into())
+                MuObserveError::Validation(format!("{subcmd} requires --service <service_name>"))
             })?;
             let candidate_digest =
                 find_flag_value(&rest, "--digest").unwrap_or_else(|| "HEAD".into());
@@ -352,6 +364,16 @@ pub fn parse_cli_args(args: &[String]) -> Result<(Option<PathBuf>, CliCommand), 
             let max_p99_latency_ms = find_flag_value(&rest, "--max-p99-ms")
                 .and_then(|s| s.parse::<f64>().ok())
                 .unwrap_or(250.0);
+            let min_mos = find_flag_value(&rest, "--min-mos").and_then(|s| s.parse::<f64>().ok());
+            let max_lpips =
+                find_flag_value(&rest, "--max-lpips").and_then(|s| s.parse::<f64>().ok());
+            let max_p95_inp_ms =
+                find_flag_value(&rest, "--max-p95-inp-ms").and_then(|s| s.parse::<f64>().ok());
+            let max_stall_ratio =
+                find_flag_value(&rest, "--max-stall-ratio").and_then(|s| s.parse::<f64>().ok());
+            let min_sample_count = find_flag_value(&rest, "--min-samples")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(1);
             CliCommand::Slo {
                 service_name,
                 candidate_digest,
@@ -359,6 +381,25 @@ pub fn parse_cli_args(args: &[String]) -> Result<(Option<PathBuf>, CliCommand), 
                 bake_window_secs,
                 max_error_logs,
                 max_p99_latency_ms,
+                min_mos,
+                max_lpips,
+                max_p95_inp_ms,
+                max_stall_ratio,
+                min_sample_count,
+            }
+        }
+        "ux-friction" => {
+            let service_name = find_flag_value(&rest, "--service");
+            let window_secs = find_flag_value(&rest, "--window-secs")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(3600);
+            let max_hotspots = find_flag_value(&rest, "--limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(20);
+            CliCommand::UxFriction {
+                service_name,
+                window_secs,
+                max_hotspots,
             }
         }
         "sql" => {
@@ -403,6 +444,12 @@ fn extract_global_flags(args: &[String]) -> Result<ExtractedGlobalFlags, MuObser
         "--window-secs",
         "--max-errors",
         "--max-p99-ms",
+        "--min-mos",
+        "--max-lpips",
+        "--max-p95-inp-ms",
+        "--max-stall-ratio",
+        "--min-samples",
+        "--limit",
         "--query",
         "--max-rows",
         "--hot-retention-days",
@@ -542,21 +589,49 @@ pub fn execute_cli_command(
             bake_window_secs,
             max_error_logs,
             max_p99_latency_ms,
+            min_mos,
+            max_lpips,
+            max_p95_inp_ms,
+            max_stall_ratio,
+            min_sample_count,
         } => {
-            let resp = evaluate_canary_slo(
+            let base = CanarySloAssertionRequest {
+                request_id: "cli-slo".into(),
+                service_name: service_name.clone(),
+                candidate_digest: candidate_digest.clone(),
+                node_id: node_id.clone(),
+                bake_window_secs: *bake_window_secs,
+                max_error_logs: *max_error_logs,
+                max_p99_latency_ms: *max_p99_latency_ms,
+            };
+            let qoe = QoeCanaryThresholds {
+                min_mos: *min_mos,
+                max_lpips: *max_lpips,
+                max_p95_inp_ms: *max_p95_inp_ms,
+                max_stall_ratio: *max_stall_ratio,
+                min_sample_count: *min_sample_count,
+            };
+            if qoe.has_any_threshold() {
+                let resp = evaluate_qoe_slo(store, &QoeSloAssertionRequest { base, qoe }, None)?;
+                Ok(serde_json::to_value(resp)?)
+            } else {
+                let resp = evaluate_canary_slo(store, &base, None)?;
+                Ok(serde_json::to_value(resp)?)
+            }
+        }
+        CliCommand::UxFriction {
+            service_name,
+            window_secs,
+            max_hotspots,
+        } => {
+            let report = analyze_ux_friction(
                 store,
-                &CanarySloAssertionRequest {
-                    request_id: "cli-slo".into(),
-                    service_name: service_name.clone(),
-                    candidate_digest: candidate_digest.clone(),
-                    node_id: node_id.clone(),
-                    bake_window_secs: *bake_window_secs,
-                    max_error_logs: *max_error_logs,
-                    max_p99_latency_ms: *max_p99_latency_ms,
-                },
+                service_name.as_deref(),
+                *window_secs,
+                *max_hotspots,
                 None,
             )?;
-            Ok(serde_json::to_value(resp)?)
+            Ok(serde_json::to_value(report)?)
         }
         CliCommand::Sql { query, max_rows } => {
             let res = execute_guarded_sql(

@@ -9,13 +9,15 @@ use axum::{
     Json, Router,
 };
 use duckdb::params;
-use mu_observable_ipc::{CanarySloAssertionRequest, RegressionGateRequest};
+use mu_observable_ipc::{
+    CanarySloAssertionRequest, QoeCanaryThresholds, QoeSloAssertionRequest, RegressionGateRequest,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::analytics::{
-    compute_test_flakiness, evaluate_benchmark_regressions, evaluate_canary_slo,
-    evaluate_regression_gate, DEFAULT_MAX_MAD_Z_SCORE,
+    analyze_ux_friction, compute_test_flakiness, evaluate_benchmark_regressions,
+    evaluate_canary_slo, evaluate_qoe_slo, evaluate_regression_gate, DEFAULT_MAX_MAD_Z_SCORE,
 };
 use crate::error::MuObserveError;
 use crate::sql_guard::{execute_guarded_sql, DEFAULT_SQL_MAX_ROWS, DEFAULT_SQL_TIMEOUT_MS};
@@ -35,6 +37,8 @@ pub const MCP_TOOL_NAMES: &[&str] = &[
     "execute_analytics_sql",
     "analyze_causal_root_cause",
     "diagnose_anomaly_ai",
+    "analyze_ux_friction",
+    "assert_qoe_slo",
 ];
 
 /// JSON-RPC 2.0 request envelope for MCP (`initialize`, `tools/list`, `tools/call`).
@@ -74,6 +78,19 @@ pub struct JsonRpcError {
 #[derive(Clone)]
 pub struct McpServer {
     store: HotDuckDbStore,
+}
+
+fn parse_qoe_thresholds_from_json(args: &Value) -> QoeCanaryThresholds {
+    QoeCanaryThresholds {
+        min_mos: args.get("min_mos").and_then(Value::as_f64),
+        max_lpips: args.get("max_lpips").and_then(Value::as_f64),
+        max_p95_inp_ms: args.get("max_p95_inp_ms").and_then(Value::as_f64),
+        max_stall_ratio: args.get("max_stall_ratio").and_then(Value::as_f64),
+        min_sample_count: args
+            .get("min_sample_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(1) as u32,
+    }
 }
 
 fn block_on_future<F: std::future::Future>(future: F) -> F::Output {
@@ -188,7 +205,12 @@ impl McpServer {
                             "node_id": { "type": "string", "default": "" },
                             "bake_window_secs": { "type": "integer", "default": 300 },
                             "max_error_logs": { "type": "integer", "default": 0 },
-                            "max_p99_latency_ms": { "type": "number", "default": 250.0 }
+                            "max_p99_latency_ms": { "type": "number", "default": 250.0 },
+                            "min_mos": { "type": "number" },
+                            "max_lpips": { "type": "number" },
+                            "max_p95_inp_ms": { "type": "number" },
+                            "max_stall_ratio": { "type": "number" },
+                            "min_sample_count": { "type": "integer", "default": 1 }
                         },
                         "required": ["service_name"]
                     }
@@ -249,6 +271,39 @@ impl McpServer {
                             "service_name": { "type": "string" }
                         },
                         "required": ["trace_id"]
+                    }
+                },
+                {
+                    "name": "analyze_ux_friction",
+                    "description": "Rank frontend UX friction hotspots (rage-clicks, dead-clicks, INP/CLS spikes, streaming stalls) correlated by W3C trace_id with backend PurePath spans and error logs.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "service_name": { "type": "string" },
+                            "window_secs": { "type": "integer", "default": 3600 },
+                            "max_hotspots": { "type": "integer", "default": 20 }
+                        }
+                    }
+                },
+                {
+                    "name": "assert_qoe_slo",
+                    "description": "Evaluate core canary SLO bounds plus perceptual QoE thresholds (min_mos, max_lpips, max_p95_inp_ms, max_stall_ratio, min_sample_count), failing closed when samples are insufficient or regressed.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "service_name": { "type": "string" },
+                            "candidate_digest": { "type": "string", "default": "HEAD" },
+                            "node_id": { "type": "string", "default": "" },
+                            "bake_window_secs": { "type": "integer", "default": 300 },
+                            "max_error_logs": { "type": "integer", "default": 0 },
+                            "max_p99_latency_ms": { "type": "number", "default": 250.0 },
+                            "min_mos": { "type": "number" },
+                            "max_lpips": { "type": "number" },
+                            "max_p95_inp_ms": { "type": "number" },
+                            "max_stall_ratio": { "type": "number" },
+                            "min_sample_count": { "type": "integer", "default": 1 }
+                        },
+                        "required": ["service_name"]
                     }
                 }
             ]
@@ -566,8 +621,68 @@ impl McpServer {
                     max_error_logs,
                     max_p99_latency_ms,
                 };
-                let resp = evaluate_canary_slo(&self.store, &req, None)?;
+                let qoe = parse_qoe_thresholds_from_json(args);
+                if qoe.has_any_threshold() {
+                    let resp = evaluate_qoe_slo(
+                        &self.store,
+                        &QoeSloAssertionRequest { base: req, qoe },
+                        None,
+                    )?;
+                    Ok(serde_json::to_value(resp)?)
+                } else {
+                    let resp = evaluate_canary_slo(&self.store, &req, None)?;
+                    Ok(serde_json::to_value(resp)?)
+                }
+            }
+            "assert_qoe_slo" => {
+                let service_name = required_str(args, "service_name")?;
+                let candidate_digest =
+                    opt_str(args, "candidate_digest").unwrap_or_else(|| "HEAD".into());
+                let node_id = opt_str(args, "node_id").unwrap_or_default();
+                let bake_window_secs = args
+                    .get("bake_window_secs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(300);
+                let max_error_logs = args
+                    .get("max_error_logs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u32;
+                let max_p99_latency_ms = args
+                    .get("max_p99_latency_ms")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(250.0);
+                let base = CanarySloAssertionRequest {
+                    request_id: "mcp-qoe-slo".into(),
+                    service_name,
+                    candidate_digest,
+                    node_id,
+                    bake_window_secs,
+                    max_error_logs,
+                    max_p99_latency_ms,
+                };
+                let qoe = parse_qoe_thresholds_from_json(args);
+                let resp =
+                    evaluate_qoe_slo(&self.store, &QoeSloAssertionRequest { base, qoe }, None)?;
                 Ok(serde_json::to_value(resp)?)
+            }
+            "analyze_ux_friction" => {
+                let service_name = opt_str(args, "service_name");
+                let window_secs = args
+                    .get("window_secs")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(3600);
+                let max_hotspots = args
+                    .get("max_hotspots")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(20) as usize;
+                let report = analyze_ux_friction(
+                    &self.store,
+                    service_name.as_deref(),
+                    window_secs,
+                    max_hotspots,
+                    None,
+                )?;
+                Ok(serde_json::to_value(report)?)
             }
             "inspect_node_utilization" => {
                 let node_id = required_str(args, "node_id")?;
