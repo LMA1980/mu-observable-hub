@@ -223,7 +223,7 @@ fn count_monitored_matching_logs(
     Ok(count)
 }
 
-fn compute_percentile(sorted_or_unsorted: &mut [f64], q: f64) -> f64 {
+pub(crate) fn compute_percentile(sorted_or_unsorted: &mut [f64], q: f64) -> f64 {
     if sorted_or_unsorted.is_empty() {
         return 0.0;
     }

@@ -1,6 +1,7 @@
 pub mod causal;
 pub mod exclusions;
 pub mod purepath;
+pub mod qoe;
 pub mod regression;
 pub mod slo;
 pub mod smartscape;
@@ -22,6 +23,10 @@ pub use purepath::{
     compute_purepath_waterfall, list_trace_summaries, PurePathLogEntry, PurePathMetricEntry,
     PurePathResponse, PurePathSpanNode, TraceListFilter, TraceListQuery, TraceListResponse,
     TraceSummaryDto,
+};
+pub use qoe::{
+    analyze_ux_friction, evaluate_qoe_slo, UxFrictionHotspot, UxFrictionReport,
+    MAX_UX_FRICTION_HOTSPOTS, MAX_UX_FRICTION_WINDOW_SECS,
 };
 pub use regression::{
     compute_active_failing_tests_with_min_ts, compute_test_flakiness,

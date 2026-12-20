@@ -8,9 +8,10 @@ use duckdb::{params, Connection};
 use mu_observable_ipc::{
     record_batch_to_benchmark_runs, record_batch_to_log_entries, record_batch_to_metric_entries,
     record_batch_to_span_entries, record_batch_to_test_runs, BenchmarkRunEntry,
-    CentralBranchSnapshot, CentralJobRecord, CentralSubmoduleSnapshot, OtelLogEntry,
-    OtelMetricEntry, OtelSpanEntry, QueryBranchSnapshotsRequest, QueryJobsHistoryRequest,
-    QuerySubmoduleSnapshotsRequest, TestCaseRunEntry,
+    CadDfmVerificationEntry, CentralBranchSnapshot, CentralJobRecord, CentralSubmoduleSnapshot,
+    LogbertAnomalyEvent, MediaProvenanceAuditEntry, OtelLogEntry, OtelMetricEntry, OtelSpanEntry,
+    QueryBranchSnapshotsRequest, QueryJobsHistoryRequest, QuerySubmoduleSnapshotsRequest,
+    TestCaseRunEntry, UxQoeEventEntry,
 };
 use serde_json::{json, Value};
 
@@ -1255,6 +1256,84 @@ impl HotDuckDbStore {
                     PRIMARY KEY (parent_repo_key, branch_key, submodule_key)
                 );
 
+                CREATE TABLE IF NOT EXISTS ux_qoe_events (
+                    timestamp_unix_nano BIGINT NOT NULL,
+                    session_id VARCHAR NOT NULL,
+                    trace_id VARCHAR,
+                    span_id VARCHAR,
+                    service_name VARCHAR NOT NULL,
+                    release_digest VARCHAR NOT NULL,
+                    node_id VARCHAR NOT NULL,
+                    route_template VARCHAR NOT NULL,
+                    event_kind VARCHAR NOT NULL,
+                    value_f64 DOUBLE NOT NULL,
+                    count INTEGER NOT NULL,
+                    stall_duration_ms DOUBLE,
+                    lcp_ms DOUBLE,
+                    inp_ms DOUBLE,
+                    cls_score DOUBLE,
+                    ttft_ms DOUBLE,
+                    tpot_ms DOUBLE,
+                    mos_score DOUBLE,
+                    lpips_score DOUBLE,
+                    media_modality VARCHAR,
+                    attributes_json VARCHAR NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS logbert_anomalies (
+                    timestamp_unix_nano BIGINT NOT NULL,
+                    node_id VARCHAR NOT NULL,
+                    subsystem VARCHAR NOT NULL,
+                    source_stream VARCHAR NOT NULL,
+                    window_size INTEGER NOT NULL,
+                    sequence_len INTEGER NOT NULL,
+                    anomaly_score DOUBLE NOT NULL,
+                    threshold DOUBLE NOT NULL,
+                    consecutive_hits INTEGER NOT NULL,
+                    log_keys_json VARCHAR NOT NULL,
+                    summary VARCHAR NOT NULL,
+                    trace_id VARCHAR,
+                    span_id VARCHAR
+                );
+
+                CREATE TABLE IF NOT EXISTS cad_dfm_verifications (
+                    timestamp_unix_nano BIGINT NOT NULL,
+                    trace_id VARCHAR NOT NULL,
+                    span_id VARCHAR NOT NULL,
+                    service_name VARCHAR NOT NULL,
+                    node_id VARCHAR NOT NULL,
+                    artifact_id VARCHAR NOT NULL,
+                    revision_tag VARCHAR NOT NULL,
+                    passed BOOLEAN NOT NULL,
+                    manifold_ok BOOLEAN NOT NULL,
+                    zero_warnings BOOLEAN NOT NULL,
+                    min_wall_mm DOUBLE,
+                    max_overhang_deg DOUBLE,
+                    hinge_clearance_mm DOUBLE,
+                    thread_clearance_mm DOUBLE,
+                    failure_mode VARCHAR,
+                    duration_ms DOUBLE NOT NULL,
+                    attributes_json VARCHAR NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS media_provenance_audits (
+                    timestamp_unix_nano BIGINT NOT NULL,
+                    trace_id VARCHAR NOT NULL,
+                    span_id VARCHAR NOT NULL,
+                    service_name VARCHAR NOT NULL,
+                    node_id VARCHAR NOT NULL,
+                    artifact_digest VARCHAR NOT NULL,
+                    modality VARCHAR NOT NULL,
+                    verifier VARCHAR NOT NULL,
+                    passed BOOLEAN NOT NULL,
+                    bit_error_rate DOUBLE,
+                    spoof_score DOUBLE,
+                    manifest_valid BOOLEAN NOT NULL,
+                    failure_reason VARCHAR,
+                    duration_ms DOUBLE NOT NULL,
+                    attributes_json VARCHAR NOT NULL
+                );
+
                 DROP TABLE IF EXISTS job_logs_store;
                 "#,
             )?;
@@ -2432,6 +2511,209 @@ impl HotDuckDbStore {
     pub fn ingest_arrow_benchmark_runs(&self, batch: &RecordBatch) -> Result<u32, MuObserveError> {
         let entries = record_batch_to_benchmark_runs(batch)?;
         self.insert_benchmark_runs_batch(&entries)
+    }
+
+    /// Inserts a batch of [`UxQoeEventEntry`] rows using strictly parameterized statements.
+    pub fn insert_ux_qoe_batch(&self, entries: &[UxQoeEventEntry]) -> Result<u32, MuObserveError> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let count = {
+            let conn = self.lock_conn()?;
+            conn.execute_batch("BEGIN TRANSACTION;")?;
+            let mut stmt = conn.prepare(
+                r#"
+                INSERT INTO ux_qoe_events (
+                    timestamp_unix_nano, session_id, trace_id, span_id, service_name,
+                    release_digest, node_id, route_template, event_kind, value_f64,
+                    count, stall_duration_ms, lcp_ms, inp_ms, cls_score,
+                    ttft_ms, tpot_ms, mos_score, lpips_score, media_modality,
+                    attributes_json
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+                "#,
+            )?;
+            let mut count = 0u32;
+            for e in entries {
+                stmt.execute(params![
+                    e.timestamp_unix_nano,
+                    e.session_id,
+                    e.trace_id,
+                    e.span_id,
+                    e.service_name,
+                    e.release_digest,
+                    e.node_id,
+                    e.route_template,
+                    e.event_kind.as_str(),
+                    e.value_f64,
+                    e.count as i32,
+                    e.stall_duration_ms,
+                    e.lcp_ms,
+                    e.inp_ms,
+                    e.cls_score,
+                    e.ttft_ms,
+                    e.tpot_ms,
+                    e.mos_score,
+                    e.lpips_score,
+                    e.media_modality,
+                    e.attributes_json,
+                ])?;
+                count = count.saturating_add(1);
+            }
+            drop(stmt);
+            conn.execute_batch("COMMIT;")?;
+            count
+        };
+        self.record_write_and_maybe_flush();
+        Ok(count)
+    }
+
+    /// Inserts a batch of [`LogbertAnomalyEvent`] rows using strictly parameterized statements.
+    pub fn insert_logbert_anomalies_batch(
+        &self,
+        entries: &[LogbertAnomalyEvent],
+    ) -> Result<u32, MuObserveError> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let count = {
+            let conn = self.lock_conn()?;
+            conn.execute_batch("BEGIN TRANSACTION;")?;
+            let mut stmt = conn.prepare(
+                r#"
+                INSERT INTO logbert_anomalies (
+                    timestamp_unix_nano, node_id, subsystem, source_stream, window_size,
+                    sequence_len, anomaly_score, threshold, consecutive_hits, log_keys_json,
+                    summary, trace_id, span_id
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                "#,
+            )?;
+            let mut count = 0u32;
+            for e in entries {
+                let keys_json = serde_json::to_string(&e.log_keys)?;
+                stmt.execute(params![
+                    e.timestamp_unix_nano,
+                    e.node_id,
+                    e.subsystem,
+                    e.source_stream,
+                    e.window_size as i32,
+                    e.sequence_len as i32,
+                    e.anomaly_score,
+                    e.threshold,
+                    e.consecutive_hits as i32,
+                    keys_json,
+                    e.summary,
+                    e.trace_id,
+                    e.span_id,
+                ])?;
+                count = count.saturating_add(1);
+            }
+            drop(stmt);
+            conn.execute_batch("COMMIT;")?;
+            count
+        };
+        self.record_write_and_maybe_flush();
+        Ok(count)
+    }
+
+    /// Inserts a batch of [`CadDfmVerificationEntry`] rows using strictly parameterized statements.
+    pub fn insert_cad_dfm_batch(
+        &self,
+        entries: &[CadDfmVerificationEntry],
+    ) -> Result<u32, MuObserveError> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let count = {
+            let conn = self.lock_conn()?;
+            conn.execute_batch("BEGIN TRANSACTION;")?;
+            let mut stmt = conn.prepare(
+                r#"
+                INSERT INTO cad_dfm_verifications (
+                    timestamp_unix_nano, trace_id, span_id, service_name, node_id,
+                    artifact_id, revision_tag, passed, manifold_ok, zero_warnings,
+                    min_wall_mm, max_overhang_deg, hinge_clearance_mm, thread_clearance_mm,
+                    failure_mode, duration_ms, attributes_json
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                "#,
+            )?;
+            let mut count = 0u32;
+            for e in entries {
+                stmt.execute(params![
+                    e.timestamp_unix_nano,
+                    e.trace_id,
+                    e.span_id,
+                    e.service_name,
+                    e.node_id,
+                    e.artifact_id,
+                    e.revision_tag,
+                    e.passed,
+                    e.manifold_ok,
+                    e.zero_warnings,
+                    e.min_wall_mm,
+                    e.max_overhang_deg,
+                    e.hinge_clearance_mm,
+                    e.thread_clearance_mm,
+                    e.failure_mode,
+                    e.duration_ms,
+                    e.attributes_json,
+                ])?;
+                count = count.saturating_add(1);
+            }
+            drop(stmt);
+            conn.execute_batch("COMMIT;")?;
+            count
+        };
+        self.record_write_and_maybe_flush();
+        Ok(count)
+    }
+
+    /// Inserts a batch of [`MediaProvenanceAuditEntry`] rows using strictly parameterized statements.
+    pub fn insert_media_provenance_batch(
+        &self,
+        entries: &[MediaProvenanceAuditEntry],
+    ) -> Result<u32, MuObserveError> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let count = {
+            let conn = self.lock_conn()?;
+            conn.execute_batch("BEGIN TRANSACTION;")?;
+            let mut stmt = conn.prepare(
+                r#"
+                INSERT INTO media_provenance_audits (
+                    timestamp_unix_nano, trace_id, span_id, service_name, node_id,
+                    artifact_digest, modality, verifier, passed, bit_error_rate,
+                    spoof_score, manifest_valid, failure_reason, duration_ms, attributes_json
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                "#,
+            )?;
+            let mut count = 0u32;
+            for e in entries {
+                stmt.execute(params![
+                    e.timestamp_unix_nano,
+                    e.trace_id,
+                    e.span_id,
+                    e.service_name,
+                    e.node_id,
+                    e.artifact_digest,
+                    e.modality,
+                    e.verifier,
+                    e.passed,
+                    e.bit_error_rate,
+                    e.spoof_score,
+                    e.manifest_valid,
+                    e.failure_reason,
+                    e.duration_ms,
+                    e.attributes_json,
+                ])?;
+                count = count.saturating_add(1);
+            }
+            drop(stmt);
+            conn.execute_batch("COMMIT;")?;
+            count
+        };
+        self.record_write_and_maybe_flush();
+        Ok(count)
     }
 
     /// Upserts a slice of [`CentralSubmoduleSnapshot`] records.

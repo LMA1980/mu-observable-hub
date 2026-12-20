@@ -10,12 +10,15 @@ use mu_ci_isolation::{
     NetworkEgressMode, SandboxBackendKind, SandboxExecutionPlan,
 };
 use mu_observable_ipc::{
-    create_fory_registry, decode_benchmark_run_batch, decode_log_batch, decode_metric_batch,
-    decode_span_batch, decode_test_run_batch, read_frame, write_frame, ControlRpcEnvelope,
-    DeterministicSecretRedactor, IpcError, IpcHeader, QueryBranchSnapshotsResponse,
-    QueryJobsHistoryResponse, QuerySubmoduleSnapshotsResponse, UpsertJobRecordResponse,
-    WalBatchAck, MSG_TYPE_ARROW_BENCH_RUNS, MSG_TYPE_ARROW_OTEL_LOGS, MSG_TYPE_ARROW_OTEL_METRICS,
-    MSG_TYPE_ARROW_OTEL_SPANS, MSG_TYPE_ARROW_TEST_RUNS, MSG_TYPE_FORY_CONTROL, MSG_TYPE_WAL_ACK,
+    create_fory_registry, decode_benchmark_run_batch, decode_cad_dfm_batch, decode_log_batch,
+    decode_logbert_anomaly_batch, decode_media_provenance_batch, decode_metric_batch,
+    decode_span_batch, decode_test_run_batch, decode_ux_qoe_batch, read_frame, write_frame,
+    ControlRpcEnvelope, DeterministicSecretRedactor, IpcError, IpcHeader,
+    QueryBranchSnapshotsResponse, QueryJobsHistoryResponse, QuerySubmoduleSnapshotsResponse,
+    UpsertJobRecordResponse, WalBatchAck, MSG_TYPE_ARROW_BENCH_RUNS, MSG_TYPE_ARROW_CAD_DFM,
+    MSG_TYPE_ARROW_LOGBERT_ANOMALIES, MSG_TYPE_ARROW_MEDIA_PROVENANCE, MSG_TYPE_ARROW_OTEL_LOGS,
+    MSG_TYPE_ARROW_OTEL_METRICS, MSG_TYPE_ARROW_OTEL_SPANS, MSG_TYPE_ARROW_TEST_RUNS,
+    MSG_TYPE_ARROW_UX_QOE, MSG_TYPE_FORY_CONTROL, MSG_TYPE_WAL_ACK,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -27,7 +30,7 @@ use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use x509_parser::prelude::*;
 
-use crate::analytics::{evaluate_canary_slo, evaluate_regression_gate};
+use crate::analytics::{evaluate_canary_slo, evaluate_qoe_slo, evaluate_regression_gate};
 use crate::error::MuObserveError;
 use crate::storage::hot_duckdb::HotDuckDbStore;
 
@@ -639,6 +642,69 @@ pub fn dispatch_frame(
             let accepted_rows = store.insert_benchmark_runs_batch(&entries)?;
             encode_wal_ack_frame(header.sequence, accepted_rows, true, None)
         }
+        MSG_TYPE_ARROW_UX_QOE => {
+            let mut entries = decode_ux_qoe_batch(payload)?;
+            let redactor = DeterministicSecretRedactor::new();
+            for e in &mut entries {
+                enforce_san_on_item(
+                    attribution,
+                    config.san_policy,
+                    &mut e.node_id,
+                    Some(&mut e.service_name),
+                )?;
+                if config.redact_on_ingest {
+                    e.redact_in_place(&redactor);
+                }
+            }
+            let accepted_rows = store.insert_ux_qoe_batch(&entries)?;
+            encode_wal_ack_frame(header.sequence, accepted_rows, true, None)
+        }
+        MSG_TYPE_ARROW_LOGBERT_ANOMALIES => {
+            let mut entries = decode_logbert_anomaly_batch(payload)?;
+            let redactor = DeterministicSecretRedactor::new();
+            for e in &mut entries {
+                enforce_san_on_item(attribution, config.san_policy, &mut e.node_id, None)?;
+                if config.redact_on_ingest {
+                    e.redact_in_place(&redactor);
+                }
+            }
+            let accepted_rows = store.insert_logbert_anomalies_batch(&entries)?;
+            encode_wal_ack_frame(header.sequence, accepted_rows, true, None)
+        }
+        MSG_TYPE_ARROW_CAD_DFM => {
+            let mut entries = decode_cad_dfm_batch(payload)?;
+            let redactor = DeterministicSecretRedactor::new();
+            for e in &mut entries {
+                enforce_san_on_item(
+                    attribution,
+                    config.san_policy,
+                    &mut e.node_id,
+                    Some(&mut e.service_name),
+                )?;
+                if config.redact_on_ingest {
+                    e.redact_in_place(&redactor);
+                }
+            }
+            let accepted_rows = store.insert_cad_dfm_batch(&entries)?;
+            encode_wal_ack_frame(header.sequence, accepted_rows, true, None)
+        }
+        MSG_TYPE_ARROW_MEDIA_PROVENANCE => {
+            let mut entries = decode_media_provenance_batch(payload)?;
+            let redactor = DeterministicSecretRedactor::new();
+            for e in &mut entries {
+                enforce_san_on_item(
+                    attribution,
+                    config.san_policy,
+                    &mut e.node_id,
+                    Some(&mut e.service_name),
+                )?;
+                if config.redact_on_ingest {
+                    e.redact_in_place(&redactor);
+                }
+            }
+            let accepted_rows = store.insert_media_provenance_batch(&entries)?;
+            encode_wal_ack_frame(header.sequence, accepted_rows, true, None)
+        }
         MSG_TYPE_FORY_CONTROL => {
             let req_env = decode_control_envelope_shared(payload)?;
             let resp_env = dispatch_control_rpc(store, req_env)?;
@@ -773,6 +839,11 @@ fn dispatch_control_rpc(
             let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
             let resp = evaluate_canary_slo(store, &req, Some(now_ns))?;
             Ok(ControlRpcEnvelope::CanarySloResp(resp))
+        }
+        ControlRpcEnvelope::QoeSloReq(req) => {
+            let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+            let resp = evaluate_qoe_slo(store, &req, Some(now_ns))?;
+            Ok(ControlRpcEnvelope::QoeSloResp(resp))
         }
         other => Err(MuObserveError::Validation(format!(
             "Unexpected ControlRpcEnvelope variant on server ingress: {other:?}"
