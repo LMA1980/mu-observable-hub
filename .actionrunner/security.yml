@@ -8,6 +8,7 @@ profiles:
       - /bin
       - /lib
       - /etc/ssl
+      - /sys/fs/cgroup
       - /var/lib/action-runner/.rustup
       - /var/lib/action-runner/.cargo
       - /var/lib/action-runner/.local

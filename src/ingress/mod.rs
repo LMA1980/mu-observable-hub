@@ -167,11 +167,25 @@ impl IngressEngine {
             format!("{trimmed}/api/")
         };
 
+        let reg_base_raw = crate::config::non_empty_env_first(&[
+            "MU_REGISTRY_URL",
+            "MUREGIST_URL",
+            "MU_OBSERVABLE_HUB_REGISTRY_URL",
+        ])
+        .unwrap_or_else(|| "http://127.0.0.1:8443".to_string());
+        let reg_base = reg_base_raw.trim_end_matches('/');
+        let reg_base = reg_base
+            .strip_suffix("/api")
+            .unwrap_or(reg_base)
+            .trim_end_matches('/');
+        let reg_upstream = format!("{reg_base}/api/");
+        let reg_v1_upstream = format!("{reg_base}/api/v1/registry/");
+
         vec![
             (
                 "route-reg",
                 "/api/reg/",
-                "http://127.0.0.1:8443/api/".to_string(),
+                reg_upstream,
                 "muregist",
                 true,
                 false,
@@ -203,7 +217,7 @@ impl IngressEngine {
             (
                 "route-reg-v1",
                 "/api/v1/registry/",
-                "http://127.0.0.1:8443/api/v1/registry/".to_string(),
+                reg_v1_upstream,
                 "muregist",
                 true,
                 false,
@@ -968,7 +982,7 @@ async fn probe_upstream_target(
         // Send a lightweight HTTP/1.1 GET so TLS 1.3 post-handshake client-cert alerts
         // are surfaced rather than masked by closing immediately after connect().
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let req = format!("GET /healthz HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n");
+        let req = format!("GET /health HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n");
         if tls_stream.write_all(req.as_bytes()).await.is_err() {
             return None;
         }
@@ -986,8 +1000,23 @@ async fn probe_upstream_target(
         .is_some()
 }
 
-fn build_ingress_tls_connector() -> Result<tokio_rustls::TlsConnector, String> {
-    let ca_path = crate::config::non_empty_env_first(&[
+#[derive(Debug, PartialEq, Eq)]
+struct IngressTlsPaths {
+    ca_path: Option<std::path::PathBuf>,
+    client_cert_path: Option<std::path::PathBuf>,
+    client_key_path: Option<std::path::PathBuf>,
+}
+
+fn resolve_ingress_tls_paths_with_lookup(
+    mut lookup: impl FnMut(&[&str]) -> Option<String>,
+    mut fallback_exists: impl FnMut(
+        &[&std::path::Path],
+        &[&std::path::Path],
+    ) -> Option<std::path::PathBuf>,
+    path_exists: impl Fn(&std::path::Path) -> bool,
+) -> Result<IngressTlsPaths, String> {
+    let ca_path = lookup(&[
+        "MU_OBSERVABLE_HUB_MTLS_CA",
         "MU_OBSERVABLE_HUB_CA_CERT",
         "MU_OBSERVABLE_HUB_TLS_CA",
         "MU_OBSERVABLE_CA_CERT",
@@ -996,13 +1025,14 @@ fn build_ingress_tls_connector() -> Result<tokio_rustls::TlsConnector, String> {
     ])
     .map(std::path::PathBuf::from)
     .or_else(|| {
-        crate::config::resolve_existing_path_with_fallback(
+        fallback_exists(
             &[std::path::Path::new(crate::config::CANONICAL_CA_CERT_PATH)],
             &[std::path::Path::new(crate::config::LEGACY_CA_CERT_PATH)],
         )
     });
 
-    let env_client_cert = crate::config::non_empty_env_first(&[
+    let env_client_cert = lookup(&[
+        "MU_OBSERVABLE_HUB_MTLS_CERT",
         "MU_OBSERVABLE_HUB_TLS_CLIENT_CERT",
         "MU_OBSERVABLE_TLS_CLIENT_CERT",
         "MUOBSERVE_TLS_CLIENT_CERT",
@@ -1010,7 +1040,8 @@ fn build_ingress_tls_connector() -> Result<tokio_rustls::TlsConnector, String> {
         "MU_OBSERVABLE_CLIENT_CERT",
         "MUOBSERVE_CLIENT_CERT",
     ]);
-    let env_client_key = crate::config::non_empty_env_first(&[
+    let env_client_key = lookup(&[
+        "MU_OBSERVABLE_HUB_MTLS_KEY",
         "MU_OBSERVABLE_HUB_TLS_CLIENT_KEY",
         "MU_OBSERVABLE_TLS_CLIENT_KEY",
         "MUOBSERVE_TLS_CLIENT_KEY",
@@ -1031,14 +1062,14 @@ fn build_ingress_tls_connector() -> Result<tokio_rustls::TlsConnector, String> {
             );
         }
         (None, None) => {
-            let fallback_cert = crate::config::non_empty_env_first(&[
+            let fallback_cert = lookup(&[
                 "MU_OBSERVABLE_HUB_SERVER_CERT",
                 "MU_OBSERVABLE_SERVER_CERT",
                 "MUOBSERVE_SERVER_CERT",
             ])
             .map(std::path::PathBuf::from)
             .or_else(|| {
-                crate::config::resolve_existing_path_with_fallback(
+                fallback_exists(
                     &[
                         std::path::Path::new("/etc/mu-observable-hub/tls/client.crt"),
                         std::path::Path::new(crate::config::CANONICAL_SERVER_CERT_PATH),
@@ -1049,14 +1080,14 @@ fn build_ingress_tls_connector() -> Result<tokio_rustls::TlsConnector, String> {
                     ],
                 )
             });
-            let fallback_key = crate::config::non_empty_env_first(&[
+            let fallback_key = lookup(&[
                 "MU_OBSERVABLE_HUB_SERVER_KEY",
                 "MU_OBSERVABLE_SERVER_KEY",
                 "MUOBSERVE_SERVER_KEY",
             ])
             .map(std::path::PathBuf::from)
             .or_else(|| {
-                crate::config::resolve_existing_path_with_fallback(
+                fallback_exists(
                     &[
                         std::path::Path::new("/etc/mu-observable-hub/tls/client.key"),
                         std::path::Path::new(crate::config::CANONICAL_SERVER_KEY_PATH),
@@ -1068,16 +1099,30 @@ fn build_ingress_tls_connector() -> Result<tokio_rustls::TlsConnector, String> {
                 )
             });
             match (fallback_cert, fallback_key) {
-                (Some(c), Some(k)) if c.exists() && k.exists() => (Some(c), Some(k)),
+                (Some(c), Some(k)) if path_exists(&c) && path_exists(&k) => (Some(c), Some(k)),
                 _ => (None, None),
             }
         }
     };
 
+    Ok(IngressTlsPaths {
+        ca_path,
+        client_cert_path,
+        client_key_path,
+    })
+}
+
+fn build_ingress_tls_connector() -> Result<tokio_rustls::TlsConnector, String> {
+    let paths = resolve_ingress_tls_paths_with_lookup(
+        crate::config::non_empty_env_first,
+        crate::config::resolve_existing_path_with_fallback,
+        |p| p.exists(),
+    )?;
+
     build_ingress_tls_connector_from_paths(
-        ca_path.as_deref(),
-        client_cert_path.as_deref(),
-        client_key_path.as_deref(),
+        paths.ca_path.as_deref(),
+        paths.client_cert_path.as_deref(),
+        paths.client_key_path.as_deref(),
     )
 }
 
@@ -1513,14 +1558,21 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let captured_req = Arc::new(Mutex::new(String::new()));
+        let captured_req_srv = Arc::clone(&captured_req);
         let srv_handle = tokio::spawn(async move {
             for _ in 0..2 {
                 if let Ok((stream, _)) = listener.accept().await {
                     let acc = acceptor.clone();
+                    let captured_req_conn = Arc::clone(&captured_req_srv);
                     tokio::spawn(async move {
                         if let Ok(mut tls) = acc.accept(stream).await {
                             let mut buf = [0u8; 256];
-                            if tls.read(&mut buf).await.is_ok() {
+                            if let Ok(n) = tls.read(&mut buf).await {
+                                let req_line = String::from_utf8_lossy(&buf[..n]).to_string();
+                                if !req_line.is_empty() {
+                                    *captured_req_conn.lock().unwrap() = req_line;
+                                }
                                 let _ = tls
                                     .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
                                     .await;
@@ -1532,7 +1584,7 @@ mod tests {
             }
         });
 
-        let target_url = format!("https://127.0.0.1:{port}/healthz");
+        let target_url = format!("https://127.0.0.1:{port}/health");
         let mtls_connector = build_ingress_tls_connector_from_paths(
             Some(&ca_path),
             Some(&cli_cert_path),
@@ -1542,6 +1594,13 @@ mod tests {
         assert!(
             probe_upstream_target(&target_url, Duration::from_secs(2), Some(&mtls_connector)).await,
             "HTTPS mTLS health probe with valid client cert must succeed"
+        );
+        assert!(
+            captured_req
+                .lock()
+                .unwrap()
+                .starts_with("GET /health HTTP/1.1\r\n"),
+            "probe must issue GET /health HTTP/1.1"
         );
 
         let no_auth_connector = build_ingress_tls_connector_from_paths(Some(&ca_path), None, None)
@@ -1557,5 +1616,145 @@ mod tests {
         );
 
         srv_handle.abort();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_registry_url_env_precedence_and_normalization() {
+        use std::sync::Mutex;
+        static REG_URL_LOCK: Mutex<()> = Mutex::new(());
+        let _lock = REG_URL_LOCK.lock().expect("lock");
+        let keys = [
+            "MU_REGISTRY_URL",
+            "MUREGIST_URL",
+            "MU_OBSERVABLE_HUB_REGISTRY_URL",
+        ];
+        let saved: Vec<(&str, Option<String>)> =
+            keys.iter().map(|&k| (k, std::env::var(k).ok())).collect();
+        for k in keys {
+            std::env::remove_var(k);
+        }
+
+        // Unset fallback preserves localhost:8443 defaults
+        let routes = IngressEngine::default_routes();
+        let reg = routes.iter().find(|r| r.0 == "route-reg").unwrap();
+        let reg_v1 = routes.iter().find(|r| r.0 == "route-reg-v1").unwrap();
+        assert_eq!(reg.2, "http://127.0.0.1:8443/api/");
+        assert_eq!(reg_v1.2, "http://127.0.0.1:8443/api/v1/registry/");
+
+        // Hub-specific fallback with trailing /api/
+        std::env::set_var(
+            "MU_OBSERVABLE_HUB_REGISTRY_URL",
+            "https://registry.example.invalid:8443/api/",
+        );
+        let routes = IngressEngine::default_routes();
+        let reg = routes.iter().find(|r| r.0 == "route-reg").unwrap();
+        let reg_v1 = routes.iter().find(|r| r.0 == "route-reg-v1").unwrap();
+        assert_eq!(reg.2, "https://registry.example.invalid:8443/api/");
+        assert_eq!(
+            reg_v1.2,
+            "https://registry.example.invalid:8443/api/v1/registry/"
+        );
+
+        // MUREGIST_URL overrides MU_OBSERVABLE_HUB_REGISTRY_URL and trims trailing /api
+        std::env::set_var("MUREGIST_URL", "https://registry.example.invalid:9443/api");
+        let routes = IngressEngine::default_routes();
+        let reg = routes.iter().find(|r| r.0 == "route-reg").unwrap();
+        let reg_v1 = routes.iter().find(|r| r.0 == "route-reg-v1").unwrap();
+        assert_eq!(reg.2, "https://registry.example.invalid:9443/api/");
+        assert_eq!(
+            reg_v1.2,
+            "https://registry.example.invalid:9443/api/v1/registry/"
+        );
+
+        // Canonical MU_REGISTRY_URL overrides both and trims trailing slash
+        std::env::set_var("MU_REGISTRY_URL", "https://registry.example.invalid:8443/");
+        let routes = IngressEngine::default_routes();
+        let reg = routes.iter().find(|r| r.0 == "route-reg").unwrap();
+        let reg_v1 = routes.iter().find(|r| r.0 == "route-reg-v1").unwrap();
+        assert_eq!(reg.2, "https://registry.example.invalid:8443/api/");
+        assert_eq!(
+            reg_v1.2,
+            "https://registry.example.invalid:8443/api/v1/registry/"
+        );
+
+        for (k, v) in saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+
+    #[test]
+    fn test_ingress_mtls_env_var_resolution() {
+        let mut vars = HashMap::new();
+        vars.insert("MU_OBSERVABLE_HUB_MTLS_CA", "/custom/mtls/ca.crt");
+        vars.insert("MU_OBSERVABLE_HUB_CA_CERT", "/other/ca.crt");
+        vars.insert("MU_OBSERVABLE_HUB_MTLS_CERT", "/custom/mtls/client.crt");
+        vars.insert("MU_OBSERVABLE_HUB_TLS_CLIENT_CERT", "/other/tls-client.crt");
+        vars.insert("MU_OBSERVABLE_HUB_MTLS_KEY", "/custom/mtls/client.key");
+        vars.insert("MU_OBSERVABLE_HUB_TLS_CLIENT_KEY", "/other/tls-client.key");
+
+        let paths = resolve_ingress_tls_paths_with_lookup(
+            |keys| {
+                crate::config::non_empty_env_first_with_lookup(keys, |k| {
+                    vars.get(k).map(|v| (*v).to_string())
+                })
+            },
+            |_, _| None,
+            |_| false,
+        )
+        .expect("MU_OBSERVABLE_HUB_MTLS_* resolution");
+        assert_eq!(
+            paths.ca_path,
+            Some(std::path::PathBuf::from("/custom/mtls/ca.crt"))
+        );
+        assert_eq!(
+            paths.client_cert_path,
+            Some(std::path::PathBuf::from("/custom/mtls/client.crt"))
+        );
+        assert_eq!(
+            paths.client_key_path,
+            Some(std::path::PathBuf::from("/custom/mtls/client.key"))
+        );
+
+        // Incomplete pair (cert set without key) must fail closed
+        vars.remove("MU_OBSERVABLE_HUB_MTLS_KEY");
+        vars.remove("MU_OBSERVABLE_HUB_TLS_CLIENT_KEY");
+        let err = resolve_ingress_tls_paths_with_lookup(
+            |keys| {
+                crate::config::non_empty_env_first_with_lookup(keys, |k| {
+                    vars.get(k).map(|v| (*v).to_string())
+                })
+            },
+            |_, _| None,
+            |_| false,
+        )
+        .expect_err("incomplete mTLS pair must error");
+        assert!(err.contains("incomplete client mTLS configuration"));
+
+        // Legacy MUOBSERVE_TLS_CLIENT_{CERT,KEY} fallback remains supported
+        let mut legacy = HashMap::new();
+        legacy.insert("MUOBSERVE_TLS_CLIENT_CERT", "/legacy/client.crt");
+        legacy.insert("MUOBSERVE_TLS_CLIENT_KEY", "/legacy/client.key");
+        let legacy_paths = resolve_ingress_tls_paths_with_lookup(
+            |keys| {
+                crate::config::non_empty_env_first_with_lookup(keys, |k| {
+                    legacy.get(k).map(|v| (*v).to_string())
+                })
+            },
+            |_, _| None,
+            |_| false,
+        )
+        .expect("legacy MUOBSERVE_TLS_CLIENT_* fallback");
+        assert_eq!(
+            legacy_paths.client_cert_path,
+            Some(std::path::PathBuf::from("/legacy/client.crt"))
+        );
+        assert_eq!(
+            legacy_paths.client_key_path,
+            Some(std::path::PathBuf::from("/legacy/client.key"))
+        );
     }
 }
