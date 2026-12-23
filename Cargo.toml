@@ -1,6 +1,6 @@
 [package]
 name = "mu-observable-hub"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Distributed OTEL + DuckDB/Parquet observability backend, centralized CI state store, hardware-aware benchmark/test regression engine, and Antigravity MCP server"
 license = "AGPL-3.0-only"

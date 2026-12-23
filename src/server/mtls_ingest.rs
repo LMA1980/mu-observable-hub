@@ -859,6 +859,22 @@ pub struct MtlsIngestServer {
     tls_config: Arc<ServerConfig>,
 }
 
+/// Returns `true` when an IPC frame write error represents a benign peer disconnect.
+#[must_use]
+pub(crate) fn is_benign_peer_disconnect(err: &IpcError) -> bool {
+    matches!(
+        err,
+        IpcError::Io(io_err)
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::UnexpectedEof
+            )
+    )
+}
+
 impl MtlsIngestServer {
     /// Creates a new [`MtlsIngestServer`].
     #[must_use]
@@ -960,7 +976,11 @@ impl MtlsIngestServer {
                             if let Err(e) =
                                 write_frame(&mut tls_stream, &resp_hdr, &resp_payload).await
                             {
-                                tracing::warn!(peer = %peer_addr, error = %e, "Failed to write mTLS frame response");
+                                if is_benign_peer_disconnect(&e) {
+                                    tracing::debug!(peer = %peer_addr, error = %e, "mTLS peer disconnected while writing frame response");
+                                } else {
+                                    tracing::warn!(peer = %peer_addr, error = %e, "Failed to write mTLS frame response");
+                                }
                                 break;
                             }
                         }
@@ -1945,5 +1965,40 @@ mod tests {
         assert_eq!(report.service_name, "mu-observable-hub");
         assert_eq!(report.memlock_bytes, 65_536 * 1024);
         assert!(report.landlock.is_none());
+    }
+
+    #[test]
+    fn test_is_benign_peer_disconnect_classification() {
+        use std::io::ErrorKind;
+
+        for kind in [
+            ErrorKind::BrokenPipe,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::UnexpectedEof,
+        ] {
+            let err = IpcError::Io(std::io::Error::new(kind, "peer gone"));
+            assert!(
+                is_benign_peer_disconnect(&err),
+                "{kind:?} must be classified as benign peer disconnect"
+            );
+        }
+
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::TimedOut,
+            ErrorKind::Other,
+        ] {
+            let err = IpcError::Io(std::io::Error::new(kind, "non-benign"));
+            assert!(
+                !is_benign_peer_disconnect(&err),
+                "{kind:?} must remain a warning-level error"
+            );
+        }
+
+        assert!(!is_benign_peer_disconnect(&IpcError::InvalidMagic));
+        assert!(!is_benign_peer_disconnect(&IpcError::MalformedHeader(
+            "bad header".into()
+        )));
     }
 }
