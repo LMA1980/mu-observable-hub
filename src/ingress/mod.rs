@@ -1035,6 +1035,7 @@ fn resolve_ingress_tls_paths_with_lookup(
         "MU_OBSERVABLE_HUB_MTLS_CERT",
         "MU_OBSERVABLE_HUB_TLS_CLIENT_CERT",
         "MU_OBSERVABLE_TLS_CLIENT_CERT",
+        "MUOBSERVE_TLS_CLIENT_CERT",
         "MU_OBSERVABLE_HUB_CLIENT_CERT",
         "MU_OBSERVABLE_CLIENT_CERT",
         "MUOBSERVE_CLIENT_CERT",
@@ -1043,6 +1044,7 @@ fn resolve_ingress_tls_paths_with_lookup(
         "MU_OBSERVABLE_HUB_MTLS_KEY",
         "MU_OBSERVABLE_HUB_TLS_CLIENT_KEY",
         "MU_OBSERVABLE_TLS_CLIENT_KEY",
+        "MUOBSERVE_TLS_CLIENT_KEY",
         "MU_OBSERVABLE_HUB_CLIENT_KEY",
         "MU_OBSERVABLE_CLIENT_KEY",
         "MUOBSERVE_CLIENT_KEY",
@@ -1731,5 +1733,28 @@ mod tests {
         )
         .expect_err("incomplete mTLS pair must error");
         assert!(err.contains("incomplete client mTLS configuration"));
+
+        // Legacy MUOBSERVE_TLS_CLIENT_{CERT,KEY} fallback remains supported
+        let mut legacy = HashMap::new();
+        legacy.insert("MUOBSERVE_TLS_CLIENT_CERT", "/legacy/client.crt");
+        legacy.insert("MUOBSERVE_TLS_CLIENT_KEY", "/legacy/client.key");
+        let legacy_paths = resolve_ingress_tls_paths_with_lookup(
+            |keys| {
+                crate::config::non_empty_env_first_with_lookup(keys, |k| {
+                    legacy.get(k).map(|v| (*v).to_string())
+                })
+            },
+            |_, _| None,
+            |_| false,
+        )
+        .expect("legacy MUOBSERVE_TLS_CLIENT_* fallback");
+        assert_eq!(
+            legacy_paths.client_cert_path,
+            Some(std::path::PathBuf::from("/legacy/client.crt"))
+        );
+        assert_eq!(
+            legacy_paths.client_key_path,
+            Some(std::path::PathBuf::from("/legacy/client.key"))
+        );
     }
 }
