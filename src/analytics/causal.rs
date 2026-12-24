@@ -88,6 +88,10 @@ pub fn compute_causal_problems(
     compute_causal_problems_with_exclusions(store, window_secs, now_unix_nano, &exclusions)
 }
 
+/// Minimum p95 latency (ms) required before zero-error MAD Z-score variance triggers a
+/// latency-regression anomaly card. Prevents sub-100ms local cache variance from paging as critical.
+pub const MIN_CAUSAL_LATENCY_ANOMALY_MS: f64 = 100.0;
+
 /// Computes causal root-cause problems across the active trace and log telemetry with explicit
 /// [`MonitoringExclusions`], skipping retired services and applying `monitoring_since_unix_nano`
 /// as a floor on `cutoff_ts` while keeping `v_traces` and `v_logs` historical rows intact.
@@ -104,20 +108,18 @@ pub fn compute_causal_problems_with_exclusions(
     let anchor_ts: i64 = match now_unix_nano {
         Some(ts) => ts,
         None => {
-            let max_span: i64 = conn
-                .query_row(
-                    "SELECT COALESCE(MAX(end_time_unix_nano), 0) FROM v_traces",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            let max_log: i64 = conn
-                .query_row(
-                    "SELECT COALESCE(MAX(timestamp_unix_nano), 0) FROM v_logs",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
+            let max_span = HotDuckDbStore::query_max_timestamp_hot_first(
+                &conn,
+                "otel_spans",
+                "end_time_unix_nano",
+                "v_traces",
+            );
+            let max_log = HotDuckDbStore::query_max_timestamp_hot_first(
+                &conn,
+                "otel_logs",
+                "timestamp_unix_nano",
+                "v_logs",
+            );
             let max_ts = max_span.max(max_log);
             if max_ts > 0 {
                 max_ts
@@ -134,14 +136,29 @@ pub fn compute_causal_problems_with_exclusions(
     } else {
         chrono::Utc::now().timestamp_millis()
     };
+    let trace_src = HotDuckDbStore::select_time_range_source(
+        &conn,
+        "otel_spans",
+        "start_time_unix_nano",
+        "v_traces",
+        cutoff_ts,
+    );
+    let log_src = HotDuckDbStore::select_time_range_source(
+        &conn,
+        "otel_logs",
+        "timestamp_unix_nano",
+        "v_logs",
+        cutoff_ts,
+    );
 
-    let mut stmt = conn.prepare(
+    let stats_sql = format!(
         r#"
         SELECT service_name, duration_ns, UPPER(status_code), span_name, COALESCE(attributes_json, '')
-        FROM v_traces
+        FROM {trace_src}
         WHERE start_time_unix_nano >= ?1
-        "#,
-    )?;
+        "#
+    );
+    let mut stmt = conn.prepare(&stats_sql)?;
 
     struct ServiceStats {
         durations: Vec<f64>,
@@ -217,8 +234,9 @@ pub fn compute_causal_problems_with_exclusions(
             (median, p95, mad_z)
         };
 
-        // Anomaly threshold: MAD Z-score > 3.0 OR error rate > 5.0% OR errors > 0
-        let is_anomaly = mad_z > 3.0 || error_rate_pct > 5.0 || stats.error_count > 0;
+        // Anomaly threshold: MAD Z-score > 3.0 with p95 >= 100ms floor OR error rate > 5.0% OR errors > 0
+        let is_latency_anomaly = mad_z > 3.0 && p95 >= MIN_CAUSAL_LATENCY_ANOMALY_MS;
+        let is_anomaly = is_latency_anomaly || error_rate_pct > 5.0 || stats.error_count > 0;
         if !is_anomaly || !processed_services.insert(service_name.clone()) {
             continue;
         }
@@ -239,16 +257,15 @@ pub fn compute_causal_problems_with_exclusions(
 
         // Find representative anomalous trace for this service
         let trace_id_opt: Option<String> = if stats.error_count > 0 {
-            conn.prepare(
+            let err_trace_sql = format!(
                 r#"
                 SELECT trace_id, span_name, COALESCE(attributes_json, '')
-                FROM v_traces
+                FROM {trace_src}
                 WHERE service_name = ?1 AND start_time_unix_nano >= ?2 AND UPPER(status_code) = 'ERROR'
                 ORDER BY start_time_unix_nano DESC
-                "#,
-            )
-            .ok()
-            .and_then(|mut s| {
+                "#
+            );
+            conn.prepare(&err_trace_sql).ok().and_then(|mut s| {
                 let mut found = None;
                 if let Ok(mut qrows) = s.query(params![service_name, cutoff_ts]) {
                     while let Ok(Some(r)) = qrows.next() {
@@ -266,10 +283,10 @@ pub fn compute_causal_problems_with_exclusions(
                 found
             })
         } else {
-            conn.prepare(
+            let slow_trace_sql = format!(
                 r#"
                 SELECT trace_id, COALESCE(attributes_json, '')
-                FROM v_traces
+                FROM {trace_src}
                 WHERE service_name = ?1
                   AND start_time_unix_nano >= ?2
                   AND NOT (
@@ -277,10 +294,9 @@ pub fn compute_causal_problems_with_exclusions(
                       OR STARTS_WITH(LOWER(TRIM(COALESCE(span_name, ''))), 'ci.stage.')
                   )
                 ORDER BY duration_ns DESC
-                "#,
-            )
-            .ok()
-            .and_then(|mut s| {
+                "#
+            );
+            conn.prepare(&slow_trace_sql).ok().and_then(|mut s| {
                 let mut found = None;
                 if let Ok(mut qrows) = s.query(params![service_name, cutoff_ts]) {
                     while let Ok(Some(r)) = qrows.next() {
@@ -298,14 +314,15 @@ pub fn compute_causal_problems_with_exclusions(
 
         if let Some(trace_id) = trace_id_opt {
             // Fetch all non-child/monitored spans in this trace to assemble call tree and compute self-times
-            let mut span_stmt = conn.prepare(
+            let span_sql = format!(
                 r#"
                 SELECT span_id, parent_span_id, service_name, start_time_unix_nano, end_time_unix_nano, duration_ns, UPPER(status_code), COALESCE(attributes_json, '')
-                FROM v_traces
+                FROM {trace_src}
                 WHERE trace_id = ?1
                 ORDER BY start_time_unix_nano ASC
-                "#,
-            )?;
+                "#
+            );
+            let mut span_stmt = conn.prepare(&span_sql)?;
             let mut span_nodes = Vec::new();
             let mut span_rows = span_stmt.query(params![trace_id])?;
             while let Some(r) = span_rows.next()? {
@@ -332,18 +349,19 @@ pub fn compute_causal_problems_with_exclusions(
             let (root_service, root_span_id, causal_chain, self_time_ratio) =
                 traverse_causal_tree(&span_nodes, service_name);
 
-            // Correlate with error logs from v_logs
+            // Correlate with error logs from hot otel_logs (falling back to v_logs)
             let mut root_err_msg: Option<String> = None;
             if let Some(ref s_id) = root_span_id {
-                if let Ok(mut estmt) = conn.prepare(
+                let span_log_sql = format!(
                     r#"
                     SELECT body, COALESCE(attributes_json, '')
-                    FROM v_logs
+                    FROM {log_src}
                     WHERE trace_id = ?1 AND span_id = ?2
                       AND (severity_number >= 17 OR UPPER(severity_text) LIKE '%ERR%' OR UPPER(severity_text) LIKE '%FATAL%')
                     ORDER BY timestamp_unix_nano DESC
-                    "#,
-                ) {
+                    "#
+                );
+                if let Ok(mut estmt) = conn.prepare(&span_log_sql) {
                     if let Ok(mut erows) = estmt.query(params![trace_id, s_id]) {
                         while let Ok(Some(r)) = erows.next() {
                             let body: String = r.get(0).unwrap_or_default();
@@ -357,15 +375,16 @@ pub fn compute_causal_problems_with_exclusions(
                 }
             }
             if root_err_msg.is_none() {
-                if let Ok(mut estmt) = conn.prepare(
+                let svc_log_sql = format!(
                     r#"
                     SELECT body, COALESCE(attributes_json, '')
-                    FROM v_logs
+                    FROM {log_src}
                     WHERE trace_id = ?1 AND service_name = ?2
                       AND (severity_number >= 17 OR UPPER(severity_text) LIKE '%ERR%' OR UPPER(severity_text) LIKE '%FATAL%')
                     ORDER BY timestamp_unix_nano DESC
-                    "#,
-                ) {
+                    "#
+                );
+                if let Ok(mut estmt) = conn.prepare(&svc_log_sql) {
                     if let Ok(mut erows) = estmt.query(params![trace_id, root_service]) {
                         while let Ok(Some(r)) = erows.next() {
                             let body: String = r.get(0).unwrap_or_default();
@@ -991,5 +1010,73 @@ mod tests {
         assert_eq!(prob.impacted_entity, "uniform-svc");
         assert_eq!(prob.category, "latency_regression");
         assert!(prob.burn_rate_bp >= 100);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_zero_error_latency_anomaly_respects_100ms_p95_floor() {
+        let store = HotDuckDbStore::open_in_memory().expect("open store");
+        let now = 1_700_000_000_000_000_000i64;
+        let mut spans = Vec::new();
+
+        // Sub-100ms service: 18 baseline spans at 15.0ms and 2 spikes at 56.7ms (zero errors).
+        // MAD Z-score is > 3.0, but p95 (56.7ms) is below MIN_CAUSAL_LATENCY_ANOMALY_MS (100.0ms).
+        for i in 0..20 {
+            let dur_ns = if i < 18 { 15_000_000 } else { 56_700_000 };
+            spans.push(OtelSpanEntry {
+                trace_id: format!("trace-sub100-{i}"),
+                span_id: format!("span-sub100-{i}"),
+                parent_span_id: None,
+                service_name: "sub100-svc".into(),
+                node_id: "node-a".into(),
+                span_name: "GET /cache".into(),
+                span_kind: "SERVER".into(),
+                start_time_unix_nano: now + i * 100_000_000,
+                end_time_unix_nano: now + i * 100_000_000 + dur_ns,
+                duration_ns: dur_ns as u64,
+                status_code: "OK".into(),
+                status_message: None,
+                attributes_json: "{}".into(),
+            });
+        }
+
+        // Above-100ms service: 18 baseline spans at 15.0ms and 2 spikes at 450.0ms (zero errors).
+        for i in 0..20 {
+            let dur_ns = if i < 18 { 15_000_000 } else { 450_000_000 };
+            spans.push(OtelSpanEntry {
+                trace_id: format!("trace-over100-{i}"),
+                span_id: format!("span-over100-{i}"),
+                parent_span_id: None,
+                service_name: "over100-svc".into(),
+                node_id: "node-a".into(),
+                span_name: "GET /query".into(),
+                span_kind: "SERVER".into(),
+                start_time_unix_nano: now + i * 100_000_000,
+                end_time_unix_nano: now + i * 100_000_000 + dur_ns,
+                duration_ns: dur_ns as u64,
+                status_code: "OK".into(),
+                status_message: None,
+                attributes_json: "{}".into(),
+            });
+        }
+
+        store.insert_spans_batch(&spans).expect("insert spans");
+        let problems = compute_causal_problems(&store, 300, Some(now + 25 * 100_000_000))
+            .expect("compute causal problems");
+
+        assert!(
+            !problems
+                .iter()
+                .any(|p| p.impacted_entity == "sub100-svc"
+                    && p.problem_id.starts_with("PROB-CAUSAL-")),
+            "zero-error sub-100ms variance must not emit a PROB-CAUSAL-* card: {problems:?}"
+        );
+        let over = problems
+            .iter()
+            .find(|p| p.impacted_entity == "over100-svc")
+            .expect("expected PROB-CAUSAL-* card for >=100ms zero-error MAD spike");
+        assert!(over.problem_id.starts_with("PROB-CAUSAL-"));
+        assert_eq!(over.category, "latency_regression");
+        assert_eq!(problems.len(), 1);
     }
 }

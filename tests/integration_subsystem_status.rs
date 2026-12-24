@@ -1792,9 +1792,10 @@ async fn test_high_cardinality_v_metrics_heartbeat_and_subsystems_under_500ms() 
         .expect("platform subsystem present");
     assert_eq!(plat.state, SubsystemHealthState::Degraded);
 
-    // Immediate write-invalidation via write_seq: inserting a fresh metric for node-stale
-    // immediately clears the 2s problem-cards cache and restores Platform -> Live.
+    // Telemetry ingest bumps write_seq without invalidating the 2s problem-cards TTL cache;
+    // exclusions_seq invalidation clears the cache immediately and restores Platform -> Live.
     let seq_before = store.write_seq();
+    let excl_seq_before = store.exclusions_seq();
     store
         .insert_metrics_batch(&[OtelMetricEntry {
             timestamp_unix_nano: now_ns,
@@ -1814,6 +1815,10 @@ async fn test_high_cardinality_v_metrics_heartbeat_and_subsystems_under_500ms() 
         }])
         .expect("insert recovery metric");
     assert!(store.write_seq() > seq_before);
+    assert_eq!(store.exclusions_seq(), excl_seq_before);
+
+    store.invalidate_problem_cards_cache();
+    assert!(store.exclusions_seq() > excl_seq_before);
 
     let resp_after = router
         .oneshot(

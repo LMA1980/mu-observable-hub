@@ -163,13 +163,12 @@ pub fn compute_smartscape_topology_with_exclusions(
 
     let anchor_ts: i64 = match now_unix_nano {
         Some(ts) => ts,
-        None => conn
-            .query_row(
-                "SELECT COALESCE(MAX(end_time_unix_nano), 0) FROM v_traces",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0),
+        None => HotDuckDbStore::query_max_timestamp_hot_first(
+            &conn,
+            "otel_spans",
+            "end_time_unix_nano",
+            "v_traces",
+        ),
     };
 
     let raw_cutoff = if anchor_ts > 0 {
@@ -178,6 +177,13 @@ pub fn compute_smartscape_topology_with_exclusions(
         0
     };
     let cutoff_ts = exclusions.apply_cutoff_floor(raw_cutoff);
+    let trace_src = HotDuckDbStore::select_time_range_source(
+        &conn,
+        "otel_spans",
+        "end_time_unix_nano",
+        "v_traces",
+        cutoff_ts,
+    );
 
     #[derive(Clone)]
     struct SpanRow {
@@ -225,16 +231,17 @@ pub fn compute_smartscape_topology_with_exclusions(
         }
     }
 
-    let mut stmt = conn.prepare(
+    let trace_query = format!(
         r#"
         SELECT
             trace_id, span_id, parent_span_id, service_name, node_id, duration_ns, status_code, span_name,
             COALESCE(attributes_json, '')
-        FROM v_traces
+        FROM {trace_src}
         WHERE end_time_unix_nano >= ?1
         ORDER BY start_time_unix_nano ASC
-        "#,
-    )?;
+        "#
+    );
+    let mut stmt = conn.prepare(&trace_query)?;
 
     let rows = stmt.query_map(params![cutoff_ts], |r| {
         let dur_ns: i64 = r.get(5)?;
@@ -275,17 +282,26 @@ pub fn compute_smartscape_topology_with_exclusions(
     }
     drop(stmt);
 
-    // Query host hardware metadata from v_metrics and v_benchmarks
+    // Query host hardware metadata from hot otel_metrics (falling back to v_metrics)
+    let metric_meta_src = HotDuckDbStore::select_time_range_source(
+        &conn,
+        "otel_metrics",
+        "timestamp_unix_nano",
+        "v_metrics",
+        cutoff_ts,
+    );
     let mut host_meta: BTreeMap<String, (String, Option<String>, Option<u32>)> = BTreeMap::new();
-    if let Ok(mut m_stmt) = conn.prepare(
+    let host_meta_sql = format!(
         r#"
         SELECT node_id, arch, cpu_cluster, vlen_bits, service_name, COALESCE(attributes_json, '')
-        FROM v_metrics
+        FROM {metric_meta_src}
+        WHERE timestamp_unix_nano >= ?1
         ORDER BY timestamp_unix_nano DESC
         LIMIT 500
-        "#,
-    ) {
-        if let Ok(m_rows) = m_stmt.query_map([], |r| {
+        "#
+    );
+    if let Ok(mut m_stmt) = conn.prepare(&host_meta_sql) {
+        if let Ok(m_rows) = m_stmt.query_map(params![cutoff_ts], |r| {
             let raw_node: String = r.get(0)?;
             let arch: String = r.get(1)?;
             let cluster: Option<String> = r.get(2)?;
@@ -526,27 +542,24 @@ pub fn evaluate_deterministic_problems_with_exclusions(
     let anchor_ts: i64 = match now_unix_nano {
         Some(ts) => ts,
         None => {
-            let max_span: i64 = conn
-                .query_row(
-                    "SELECT COALESCE(MAX(end_time_unix_nano), 0) FROM v_traces",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            let max_log: i64 = conn
-                .query_row(
-                    "SELECT COALESCE(MAX(timestamp_unix_nano), 0) FROM v_logs",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            let max_metric: i64 = conn
-                .query_row(
-                    "SELECT COALESCE(MAX(timestamp_unix_nano), 0) FROM v_metrics",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
+            let max_span = HotDuckDbStore::query_max_timestamp_hot_first(
+                &conn,
+                "otel_spans",
+                "end_time_unix_nano",
+                "v_traces",
+            );
+            let max_log = HotDuckDbStore::query_max_timestamp_hot_first(
+                &conn,
+                "otel_logs",
+                "timestamp_unix_nano",
+                "v_logs",
+            );
+            let max_metric = HotDuckDbStore::query_max_timestamp_hot_first(
+                &conn,
+                "otel_metrics",
+                "timestamp_unix_nano",
+                "v_metrics",
+            );
             max_span.max(max_log).max(max_metric)
         }
     };
@@ -711,11 +724,21 @@ pub fn evaluate_deterministic_problems_with_exclusions(
     }
 
     // 4. Evaluate Heartbeat Staleness across canonical cluster hosts (nodes reporting host-level
-    // daemon metrics in v_metrics, excluding child-context spans and trace-only fixture nodes)
+    // daemon metrics, bounded to a 24h discovery window on hot otel_metrics when covered)
     if anchor_ts > 0 {
         let staleness_threshold_ns: i64 = 300_000_000_000; // 5 minutes
+        let host_discovery_cutoff_ns = exclusions
+            .apply_cutoff_floor(anchor_ts.saturating_sub(86_400_i64 * 1_000_000_000))
+            .max(0);
+        let metric_src = HotDuckDbStore::select_time_range_source(
+            &conn,
+            "otel_metrics",
+            "timestamp_unix_nano",
+            "v_metrics",
+            host_discovery_cutoff_ns,
+        );
         let mut canonical_hosts = BTreeSet::new();
-        if let Ok(mut ch_stmt) = conn.prepare(
+        let ch_sql = format!(
             r#"
             SELECT DISTINCT
                 node_id,
@@ -726,21 +749,20 @@ pub fn evaluate_deterministic_problems_with_exclusions(
                         THEN COALESCE(attributes_json, '')
                     ELSE ''
                 END AS attr_group
-            FROM v_metrics
-            WHERE (?1 IS NULL OR timestamp_unix_nano >= ?1)
+            FROM {metric_src}
+            WHERE timestamp_unix_nano >= ?1
               AND TRIM(node_id) != ''
-            "#,
-        ) {
-            if let Ok(ch_rows) =
-                ch_stmt.query_map(params![exclusions.monitoring_since_unix_nano], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                })
-            {
+            "#
+        );
+        if let Ok(mut ch_stmt) = conn.prepare(&ch_sql) {
+            if let Ok(ch_rows) = ch_stmt.query_map(params![host_discovery_cutoff_ns], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            }) {
                 for (raw_node, raw_svc, metric_name, attrs_json) in ch_rows.flatten() {
                     let clean_svc = redactor.redact_str(&raw_svc);
                     if exclusions.is_service_excluded(&raw_svc)
@@ -788,13 +810,40 @@ pub fn evaluate_deterministic_problems_with_exclusions(
                 .collect();
 
             if !missing_hosts.is_empty() {
-                let historical_last_seen = query_heartbeat_last_seen_rows(
+                // Intermediate fast path: check the 24h discovery window (hot tables when covered)
+                // before falling back to the full cold+hot history scan for hosts still absent.
+                let mut historical_last_seen = query_heartbeat_last_seen_rows(
                     &conn,
-                    HeartbeatQueryWindow::Full(exclusions.monitoring_since_unix_nano),
+                    HeartbeatQueryWindow::Recent(host_discovery_cutoff_ns),
                     &missing_hosts,
                     exclusions,
                     &redactor,
                 );
+                let still_missing_hosts: BTreeSet<String> = missing_hosts
+                    .iter()
+                    .filter(|host| !historical_last_seen.contains_key(*host))
+                    .cloned()
+                    .collect();
+                if !still_missing_hosts.is_empty() {
+                    let full_last_seen = query_heartbeat_last_seen_rows(
+                        &conn,
+                        HeartbeatQueryWindow::Full(exclusions.monitoring_since_unix_nano),
+                        &still_missing_hosts,
+                        exclusions,
+                        &redactor,
+                    );
+                    for (clean_node, entry) in full_last_seen {
+                        historical_last_seen
+                            .entry(clean_node)
+                            .and_modify(|(prev_raw, ts)| {
+                                if entry.1 > *ts {
+                                    *ts = entry.1;
+                                    *prev_raw = entry.0.clone();
+                                }
+                            })
+                            .or_insert(entry);
+                    }
+                }
                 for (clean_node, (raw_node, last_seen_ns)) in historical_last_seen {
                     let lag_ns = anchor_ts.saturating_sub(last_seen_ns);
                     if lag_ns > staleness_threshold_ns {
@@ -1001,9 +1050,32 @@ fn query_heartbeat_last_seen_rows(
     exclusions: &MonitoringExclusions,
     redactor: &PrivacyRedactor,
 ) -> BTreeMap<String, (String, i64)> {
-    let sql = match window {
-        HeartbeatQueryWindow::Recent(_) => {
-            r#"
+    let sql_buf: String;
+    let sql: &str = match window {
+        HeartbeatQueryWindow::Recent(ts) => {
+            let trace_src = HotDuckDbStore::select_time_range_source(
+                conn,
+                "otel_spans",
+                "end_time_unix_nano",
+                "v_traces",
+                ts,
+            );
+            let metric_src = HotDuckDbStore::select_time_range_source(
+                conn,
+                "otel_metrics",
+                "timestamp_unix_nano",
+                "v_metrics",
+                ts,
+            );
+            let log_src = HotDuckDbStore::select_time_range_source(
+                conn,
+                "otel_logs",
+                "timestamp_unix_nano",
+                "v_logs",
+                ts,
+            );
+            sql_buf = format!(
+                r#"
             SELECT
                 node_id,
                 service_name,
@@ -1015,22 +1087,24 @@ fn query_heartbeat_last_seen_rows(
                 MAX(ts_ns) AS last_seen_ns
             FROM (
                 SELECT node_id, service_name, attributes_json, end_time_unix_nano AS ts_ns
-                FROM v_traces
+                FROM {trace_src}
                 WHERE end_time_unix_nano >= ?1
                   AND TRIM(node_id) != ''
                 UNION ALL
                 SELECT node_id, service_name, attributes_json, timestamp_unix_nano AS ts_ns
-                FROM v_metrics
+                FROM {metric_src}
                 WHERE timestamp_unix_nano >= ?1
                   AND TRIM(node_id) != ''
                 UNION ALL
                 SELECT node_id, service_name, attributes_json, timestamp_unix_nano AS ts_ns
-                FROM v_logs
+                FROM {log_src}
                 WHERE timestamp_unix_nano >= ?1
                   AND TRIM(node_id) != ''
             )
             GROUP BY 1, 2, 3
             "#
+            );
+            &sql_buf
         }
         HeartbeatQueryWindow::Full(_) => {
             r#"
@@ -1130,23 +1204,30 @@ fn find_latest_trace_for_node(
     min_ts: Option<i64>,
     exclusions: &MonitoringExclusions,
 ) -> Option<String> {
-    let mut stmt = conn
-        .prepare(
+    for source in ["otel_spans", "v_traces"] {
+        let sql = format!(
             r#"
             SELECT trace_id, COALESCE(attributes_json, '')
-            FROM v_traces
+            FROM {source}
             WHERE node_id = ?1
               AND (?2 IS NULL OR end_time_unix_nano >= ?2)
             ORDER BY end_time_unix_nano DESC
-            "#,
-        )
-        .ok()?;
-    let mut rows = stmt.query(params![raw_node, min_ts]).ok()?;
-    while let Ok(Some(r)) = rows.next() {
-        let tid: String = r.get(0).ok()?;
-        let attrs: String = r.get(1).unwrap_or_default();
-        if !exclusions.is_attributes_excluded_from_slo(&attrs) {
-            return Some(tid);
+            "#
+        );
+        let Ok(mut stmt) = conn.prepare(&sql) else {
+            continue;
+        };
+        let Ok(mut rows) = stmt.query(params![raw_node, min_ts]) else {
+            continue;
+        };
+        while let Ok(Some(r)) = rows.next() {
+            let Ok(tid) = r.get::<_, String>(0) else {
+                continue;
+            };
+            let attrs: String = r.get(1).unwrap_or_default();
+            if !exclusions.is_attributes_excluded_from_slo(&attrs) {
+                return Some(tid);
+            }
         }
     }
     None
