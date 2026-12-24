@@ -148,13 +148,23 @@ impl IngressEngine {
         *guard = listen_addr.into();
     }
 
-    /// Returns the canonical default ingress route definitions.
+    /// Returns the canonical default ingress route definitions using process environment variables.
     pub fn default_routes() -> Vec<(&'static str, &'static str, String, &'static str, bool, bool)> {
-        let ci_base = crate::config::non_empty_env_first(&[
-            "MU_CI_CONTROLLER_URL",
-            "MUCI_CONTROLLER_URL",
-            "ACTIONRUNNER_CONTROLLER_URL",
-        ])
+        Self::default_routes_with_lookup(|k| std::env::var(k).ok())
+    }
+
+    /// Pure lookup variant of [`Self::default_routes`] for deterministic, Miri-safe unit testing.
+    pub fn default_routes_with_lookup(
+        mut lookup: impl FnMut(&str) -> Option<String>,
+    ) -> Vec<(&'static str, &'static str, String, &'static str, bool, bool)> {
+        let ci_base = crate::config::non_empty_env_first_with_lookup(
+            &[
+                "MU_CI_CONTROLLER_URL",
+                "MUCI_CONTROLLER_URL",
+                "ACTIONRUNNER_CONTROLLER_URL",
+            ],
+            &mut lookup,
+        )
         .unwrap_or_else(|| "http://127.0.0.1:8000".to_string());
         let ci_upstream = if ci_base.ends_with("/api") || ci_base.ends_with("/api/") {
             if ci_base.ends_with('/') {
@@ -167,11 +177,14 @@ impl IngressEngine {
             format!("{trimmed}/api/")
         };
 
-        let reg_base_raw = crate::config::non_empty_env_first(&[
-            "MU_REGISTRY_URL",
-            "MUREGIST_URL",
-            "MU_OBSERVABLE_HUB_REGISTRY_URL",
-        ])
+        let reg_base_raw = crate::config::non_empty_env_first_with_lookup(
+            &[
+                "MU_REGISTRY_URL",
+                "MUREGIST_URL",
+                "MU_OBSERVABLE_HUB_REGISTRY_URL",
+            ],
+            &mut lookup,
+        )
         .unwrap_or_else(|| "http://127.0.0.1:8443".to_string());
         let reg_base = reg_base_raw.trim_end_matches('/');
         let reg_base = reg_base
@@ -181,7 +194,7 @@ impl IngressEngine {
         let reg_upstream = format!("{reg_base}/api/");
         let reg_v1_upstream = format!("{reg_base}/api/v1/registry/");
 
-        vec![
+        let mut routes = vec![
             (
                 "route-reg",
                 "/api/reg/",
@@ -222,7 +235,37 @@ impl IngressEngine {
                 true,
                 false,
             ),
-        ]
+        ];
+
+        if let Some(mr_upstream) = crate::config::non_empty_env_first_with_lookup(
+            &["MU_MODEL_RUNNER_URL", "JERO_MANAGER_URL"],
+            &mut lookup,
+        ) {
+            routes.push((
+                "route-mr",
+                "/api/mr/",
+                mr_upstream,
+                "jero-manager",
+                true,
+                false,
+            ));
+        }
+
+        if let Some(auth_upstream) = crate::config::non_empty_env_first_with_lookup(
+            &["MU_AUTH_PROBE_URL", "MU_OBSERVABLE_HUB_AUTH_PROBE_URL"],
+            &mut lookup,
+        ) {
+            routes.push((
+                "route-auth",
+                "/api/auth/",
+                auth_upstream,
+                "mu-auth",
+                true,
+                false,
+            ));
+        }
+
+        routes
     }
 
     fn register_default_routes_sync(&self) {
@@ -869,6 +912,7 @@ impl UpstreamHealthChecker {
                         let start = std::time::Instant::now();
                         let success = probe_upstream_target(
                             &up.target_url,
+                            &up.service_name,
                             probe_timeout,
                             connector.as_ref(),
                         )
@@ -962,12 +1006,52 @@ fn parse_host_port(target_url: &str) -> (bool, String, u16, String) {
     (is_https, host, port, base_path.to_string())
 }
 
+fn resolve_probe_path(target_url: &str, service_name: &str) -> String {
+    let (_, _, _, base_path) = parse_host_port(target_url);
+    let trimmed = base_path.trim_end_matches('/');
+    if matches!(
+        trimmed,
+        "" | "/api" | "/api/cd" | "/api/mr" | "/api/auth" | "/api/v1/registry"
+    ) {
+        if service_name.eq_ignore_ascii_case("jero-manager") {
+            "/v1/models".to_string()
+        } else {
+            "/health".to_string()
+        }
+    } else {
+        base_path
+    }
+}
+
+fn is_healthy_probe_status_line(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let line = text.lines().next().unwrap_or("").trim();
+    let mut parts = line.split_whitespace();
+    let Some(version) = parts.next() else {
+        return false;
+    };
+    if !version.starts_with("HTTP/") {
+        return false;
+    }
+    let Some(code_str) = parts.next() else {
+        return false;
+    };
+    let Ok(code) = code_str.parse::<u16>() else {
+        return false;
+    };
+    (200..400).contains(&code) || code == 401 || code == 403
+}
+
 async fn probe_upstream_target(
     target_url: &str,
+    service_name: &str,
     probe_timeout: Duration,
     tls_connector: Option<&tokio_rustls::TlsConnector>,
 ) -> bool {
     let (is_https, host, port, _) = parse_host_port(target_url);
+    let probe_path = resolve_probe_path(target_url, service_name);
     let fut = async move {
         let tcp = tokio::net::TcpStream::connect((host.as_str(), port))
             .await
@@ -982,16 +1066,27 @@ async fn probe_upstream_target(
         // Send a lightweight HTTP/1.1 GET so TLS 1.3 post-handshake client-cert alerts
         // are surfaced rather than masked by closing immediately after connect().
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let req = format!("GET /health HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n");
+        let req =
+            format!("GET {probe_path} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n");
         if tls_stream.write_all(req.as_bytes()).await.is_err() {
             return None;
         }
         let _ = tls_stream.flush().await;
-        let mut buf = [0u8; 64];
-        match tls_stream.read(&mut buf).await {
-            Ok(_) => Some(()),
-            Err(_) => None,
+        let mut buf = [0u8; 128];
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            match tls_stream.read(&mut buf[filled..]).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    filled += n;
+                    if buf[..filled].contains(&b'\n') {
+                        break;
+                    }
+                }
+                Err(_) => return None,
+            }
         }
+        is_healthy_probe_status_line(&buf[..filled]).then_some(())
     };
     tokio::time::timeout(probe_timeout, fut)
         .await
@@ -1592,7 +1687,13 @@ mod tests {
         )
         .expect("mTLS connector");
         assert!(
-            probe_upstream_target(&target_url, Duration::from_secs(2), Some(&mtls_connector)).await,
+            probe_upstream_target(
+                &target_url,
+                "muregist",
+                Duration::from_secs(2),
+                Some(&mtls_connector)
+            )
+            .await,
             "HTTPS mTLS health probe with valid client cert must succeed"
         );
         assert!(
@@ -1608,6 +1709,7 @@ mod tests {
         assert!(
             !probe_upstream_target(
                 &target_url,
+                "muregist",
                 Duration::from_secs(2),
                 Some(&no_auth_connector)
             )
@@ -1756,5 +1858,235 @@ mod tests {
             legacy_paths.client_key_path,
             Some(std::path::PathBuf::from("/legacy/client.key"))
         );
+    }
+
+    #[test]
+    fn test_default_routes_registers_optional_model_runner_and_auth_probes() {
+        // When unset, preserves exact 5 default routes
+        let unset = IngressEngine::default_routes_with_lookup(|_| None);
+        assert_eq!(unset.len(), 5);
+        assert!(!unset.iter().any(|r| r.0 == "route-mr"));
+        assert!(!unset.iter().any(|r| r.0 == "route-auth"));
+
+        // Blank values are ignored
+        let mut blank = HashMap::new();
+        blank.insert("MU_MODEL_RUNNER_URL", "   ");
+        blank.insert("MU_AUTH_PROBE_URL", "");
+        let blank_routes =
+            IngressEngine::default_routes_with_lookup(|k| blank.get(k).map(|v| (*v).to_string()));
+        assert_eq!(blank_routes.len(), 5);
+
+        // Fallback vars JERO_MANAGER_URL and MU_OBSERVABLE_HUB_AUTH_PROBE_URL register both routes
+        let mut fallback = HashMap::new();
+        fallback.insert(
+            "JERO_MANAGER_URL",
+            "https://worker-riscv64.example.invalid:8443",
+        );
+        fallback.insert(
+            "MU_OBSERVABLE_HUB_AUTH_PROBE_URL",
+            "https://node-a.example.invalid:9444/health",
+        );
+        let fb_routes = IngressEngine::default_routes_with_lookup(|k| {
+            fallback.get(k).map(|v| (*v).to_string())
+        });
+        assert_eq!(fb_routes.len(), 7);
+        let mr = fb_routes.iter().find(|r| r.0 == "route-mr").unwrap();
+        assert_eq!(mr.1, "/api/mr/");
+        assert_eq!(mr.2, "https://worker-riscv64.example.invalid:8443");
+        assert_eq!(mr.3, "jero-manager");
+        assert!(mr.4);
+        assert!(!mr.5);
+        let auth = fb_routes.iter().find(|r| r.0 == "route-auth").unwrap();
+        assert_eq!(auth.1, "/api/auth/");
+        assert_eq!(auth.2, "https://node-a.example.invalid:9444/health");
+        assert_eq!(auth.3, "mu-auth");
+        assert!(auth.4);
+        assert!(!auth.5);
+
+        // Primary vars override fallbacks
+        let mut primary = fallback.clone();
+        primary.insert(
+            "MU_MODEL_RUNNER_URL",
+            "https://worker-riscv64.example.invalid:8443/v1/models",
+        );
+        primary.insert(
+            "MU_AUTH_PROBE_URL",
+            "https://node-a.example.invalid:9444/api/health",
+        );
+        let pri_routes =
+            IngressEngine::default_routes_with_lookup(|k| primary.get(k).map(|v| (*v).to_string()));
+        assert_eq!(
+            pri_routes.iter().find(|r| r.0 == "route-mr").unwrap().2,
+            "https://worker-riscv64.example.invalid:8443/v1/models"
+        );
+        assert_eq!(
+            pri_routes.iter().find(|r| r.0 == "route-auth").unwrap().2,
+            "https://node-a.example.invalid:9444/api/health"
+        );
+    }
+
+    #[test]
+    fn test_resolve_probe_path_and_status_line_validation() {
+        assert_eq!(
+            resolve_probe_path(
+                "https://worker-riscv64.example.invalid:8443",
+                "jero-manager"
+            ),
+            "/v1/models"
+        );
+        assert_eq!(
+            resolve_probe_path(
+                "https://worker-riscv64.example.invalid:8443/api/",
+                "jero-manager"
+            ),
+            "/v1/models"
+        );
+        assert_eq!(
+            resolve_probe_path(
+                "https://worker-riscv64.example.invalid:8443/v1/models",
+                "jero-manager"
+            ),
+            "/v1/models"
+        );
+        assert_eq!(
+            resolve_probe_path(
+                "https://worker-riscv64.example.invalid:8443/api/mr/v1/status",
+                "jero-manager"
+            ),
+            "/api/mr/v1/status"
+        );
+        assert_eq!(
+            resolve_probe_path("https://node-a.example.invalid:8443/api/", "muregist"),
+            "/health"
+        );
+        assert_eq!(
+            resolve_probe_path("https://node-a.example.invalid:9444/api/health", "mu-auth"),
+            "/api/health"
+        );
+
+        assert!(is_healthy_probe_status_line(b"HTTP/1.1 200 OK\r\n"));
+        assert!(is_healthy_probe_status_line(b"HTTP/1.1 204 No Content\r\n"));
+        assert!(is_healthy_probe_status_line(b"HTTP/1.1 302 Found\r\n"));
+        assert!(is_healthy_probe_status_line(
+            b"HTTP/1.1 401 Unauthorized\r\n"
+        ));
+        assert!(is_healthy_probe_status_line(b"HTTP/1.1 403 Forbidden\r\n"));
+        assert!(!is_healthy_probe_status_line(b""));
+        assert!(!is_healthy_probe_status_line(b"HTTP/1.1 404 Not Found\r\n"));
+        assert!(!is_healthy_probe_status_line(
+            b"HTTP/1.1 500 Internal Server Error\r\n"
+        ));
+        assert!(!is_healthy_probe_status_line(
+            b"HTTP/1.1 503 Service Unavailable\r\n"
+        ));
+        assert!(!is_healthy_probe_status_line(b"GARBAGE\r\n"));
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn test_upstream_probe_jero_manager_uses_v1_models_and_checks_status() {
+        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut ca_params = CertificateParams::new(vec!["probe-ca".to_string()]).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "probe-ca");
+        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_issuer = Issuer::from_params(&ca_params, &ca_key);
+
+        let srv_params = CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+        let srv_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
+
+        let cli_params = CertificateParams::new(vec!["hub.node-a".to_string()]).unwrap();
+        let cli_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cli_cert = cli_params.signed_by(&cli_key, &ca_issuer).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("ca.crt");
+        let cli_cert_path = dir.path().join("client.crt");
+        let cli_key_path = dir.path().join("client.key");
+        std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+        std::fs::write(&cli_cert_path, cli_cert.pem()).unwrap();
+        std::fs::write(&cli_key_path, cli_key.serialize_pem()).unwrap();
+
+        let srv_cfg = crate::server::build_mtls_server_config(
+            &ca_cert.pem(),
+            &srv_cert.pem(),
+            &srv_key.serialize_pem(),
+        )
+        .expect("server mTLS config");
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_cfg));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv_handle = tokio::spawn(async move {
+            for _ in 0..3 {
+                if let Ok((stream, _)) = listener.accept().await {
+                    let acc = acceptor.clone();
+                    tokio::spawn(async move {
+                        if let Ok(mut tls) = acc.accept(stream).await {
+                            let mut buf = [0u8; 256];
+                            if let Ok(n) = tls.read(&mut buf).await {
+                                let req = String::from_utf8_lossy(&buf[..n]);
+                                let resp = if req.starts_with("GET /v1/models ") {
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".as_slice()
+                                } else if req.starts_with("GET /api/mr/v1/status ") {
+                                    b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"
+                                        .as_slice()
+                                } else {
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+                                        .as_slice()
+                                };
+                                let _ = tls.write_all(resp).await;
+                                let _ = tls.flush().await;
+                            }
+                        }
+                    });
+                }
+            }
+        });
+
+        let connector = build_ingress_tls_connector_from_paths(
+            Some(&ca_path),
+            Some(&cli_cert_path),
+            Some(&cli_key_path),
+        )
+        .expect("connector");
+
+        assert!(
+            probe_upstream_target(
+                &format!("https://127.0.0.1:{port}"),
+                "jero-manager",
+                Duration::from_secs(2),
+                Some(&connector)
+            )
+            .await,
+            "jero-manager base URL must probe GET /v1/models and accept 200"
+        );
+        assert!(
+            probe_upstream_target(
+                &format!("https://127.0.0.1:{port}/api/mr/v1/status"),
+                "jero-manager",
+                Duration::from_secs(2),
+                Some(&connector)
+            )
+            .await,
+            "auth-protected /api/mr/v1/status returning 401 must be treated as reachable"
+        );
+        assert!(
+            !probe_upstream_target(
+                &format!("https://127.0.0.1:{port}/health"),
+                "jero-manager",
+                Duration::from_secs(2),
+                Some(&connector)
+            )
+            .await,
+            "explicit 404 response must fail the health probe"
+        );
+
+        srv_handle.abort();
     }
 }
