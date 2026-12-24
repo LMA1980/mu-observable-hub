@@ -350,17 +350,33 @@ struct ManualOverrideRecord {
     updated_by: Option<String>,
 }
 
+/// Canonical environment variable controlling fail-closed unconfigured subsystem probes.
+pub const ENV_REQUIRE_SUBSYSTEM_PROBES_KEYS: &[&str] =
+    &["MU_OBSERVABLE_HUB_REQUIRE_SUBSYSTEM_PROBES"];
+
+/// Parses `MU_OBSERVABLE_HUB_REQUIRE_SUBSYSTEM_PROBES` (`"true"` or `"1"`, case-insensitive)
+/// via a caller-supplied lookup closure so unit tests stay deterministic and Miri-safe.
+#[must_use]
+pub fn parse_require_subsystem_probes_with_lookup(
+    lookup: impl FnMut(&str) -> Option<String>,
+) -> bool {
+    crate::config::non_empty_env_first_with_lookup(ENV_REQUIRE_SUBSYSTEM_PROBES_KEYS, lookup)
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1"))
+}
+
 /// Thread-safe registry tracking live probe state and manual overrides for all 7 subsystems.
 pub struct SubsystemStatusRegistry {
     overrides: RwLock<HashMap<PlatformSubsystemId, ManualOverrideRecord>>,
     store: Option<HotDuckDbStore>,
     redactor: PrivacyRedactor,
+    require_subsystem_probes: bool,
 }
 
 impl std::fmt::Debug for SubsystemStatusRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SubsystemStatusRegistry")
             .field("has_store", &self.store.is_some())
+            .field("require_subsystem_probes", &self.require_subsystem_probes)
             .finish()
     }
 }
@@ -369,20 +385,40 @@ impl SubsystemStatusRegistry {
     /// Creates an in-memory registry without DuckDB persistence (useful for unit tests and Miri).
     #[must_use]
     pub fn in_memory() -> std::sync::Arc<Self> {
+        Self::in_memory_with_require_probes(false)
+    }
+
+    /// Creates an in-memory registry with explicit `require_subsystem_probes` policy
+    /// (useful for deterministic, Miri-safe unit tests).
+    #[must_use]
+    pub fn in_memory_with_require_probes(require_subsystem_probes: bool) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             overrides: RwLock::new(HashMap::new()),
             store: None,
             redactor: PrivacyRedactor::new(),
+            require_subsystem_probes,
         })
     }
 
     /// Creates a registry backed by `HotDuckDbStore` for durable maintenance override state and SSE events.
     #[must_use]
     pub fn new(store: HotDuckDbStore) -> std::sync::Arc<Self> {
+        let require_subsystem_probes =
+            parse_require_subsystem_probes_with_lookup(|k| std::env::var(k).ok());
+        Self::new_with_require_probes(store, require_subsystem_probes)
+    }
+
+    /// Creates a registry backed by `HotDuckDbStore` with an explicit `require_subsystem_probes` policy.
+    #[must_use]
+    pub fn new_with_require_probes(
+        store: HotDuckDbStore,
+        require_subsystem_probes: bool,
+    ) -> std::sync::Arc<Self> {
         let registry = std::sync::Arc::new(Self {
             overrides: RwLock::new(HashMap::new()),
             store: Some(store),
             redactor: PrivacyRedactor::new(),
+            require_subsystem_probes,
         });
         registry.init_persistence_and_hydrate();
         registry
@@ -869,6 +905,27 @@ impl SubsystemStatusRegistry {
                     (
                         SubsystemHealthState::Live,
                         "Auto-detected live canary and A/B rollout pipeline".to_string(),
+                    )
+                }
+            }
+            PlatformSubsystemId::Ci
+            | PlatformSubsystemId::Cd
+            | PlatformSubsystemId::Repository
+            | PlatformSubsystemId::ModelRunner => {
+                if let Some(up) = matched_upstream {
+                    map_upstream_probe(up)
+                } else if self.require_subsystem_probes {
+                    (
+                        SubsystemHealthState::Degraded,
+                        format!(
+                            "{} upstream health probe not configured",
+                            id.display_label()
+                        ),
+                    )
+                } else {
+                    (
+                        SubsystemHealthState::Live,
+                        format!("{} auto probe nominal", id.display_label()),
                     )
                 }
             }
@@ -1873,6 +1930,123 @@ mod tests {
         let plat_anon = find_sub(&anon_snap, PlatformSubsystemId::Platform);
         assert_eq!(plat_anon.state, SubsystemHealthState::Live);
         assert_eq!(plat_anon.summary, "Operational");
+    }
+
+    #[test]
+    fn test_parse_require_subsystem_probes_with_lookup() {
+        let eval = |val: Option<&str>| {
+            parse_require_subsystem_probes_with_lookup(|k| {
+                if k == "MU_OBSERVABLE_HUB_REQUIRE_SUBSYSTEM_PROBES" {
+                    val.map(ToOwned::to_owned)
+                } else {
+                    None
+                }
+            })
+        };
+        assert!(!eval(None));
+        assert!(!eval(Some("")));
+        assert!(!eval(Some("   ")));
+        assert!(!eval(Some("false")));
+        assert!(!eval(Some("0")));
+        assert!(!eval(Some("yes")));
+        assert!(eval(Some("true")));
+        assert!(eval(Some("TRUE")));
+        assert!(eval(Some(" 1 ")));
+    }
+
+    #[test]
+    fn test_model_runner_upstream_unhealthy_and_degraded_transition_immediately() {
+        let reg = SubsystemStatusRegistry::in_memory_with_require_probes(true);
+        let now = 1_700_000_000_000i64;
+
+        for (health_state, expected_state, expected_count) in [
+            ("DEGRADED", SubsystemHealthState::Degraded, 1),
+            ("UNHEALTHY", SubsystemHealthState::Offline, 1),
+            ("HEALTHY", SubsystemHealthState::Live, 0),
+        ] {
+            let mut ups = sample_upstreams();
+            ups.push(IngressUpstreamDto {
+                upstream_id: "upstream-jero-manager".into(),
+                target_url: "https://192.0.2.20:8443/health".into(),
+                service_name: "jero-manager".into(),
+                health_state: health_state.into(),
+                latency_ms: 8.5,
+                success_rate_pct: if health_state == "HEALTHY" {
+                    100.0
+                } else {
+                    0.0
+                },
+                active_connections: 0,
+                last_check_ms: now,
+            });
+            let snap = reg.snapshot(&ups, false, Some(now));
+            assert_eq!(snap.overall_state, expected_state);
+            assert_eq!(snap.degraded_or_offline_count, expected_count);
+            let mr = snap
+                .subsystems
+                .iter()
+                .find(|s| s.id == PlatformSubsystemId::ModelRunner)
+                .unwrap();
+            assert_eq!(mr.state, expected_state);
+            assert_eq!(mr.upstream_health.as_deref(), Some(health_state));
+        }
+    }
+
+    #[test]
+    fn test_require_subsystem_probes_reports_degraded_when_unconfigured() {
+        let reg = SubsystemStatusRegistry::in_memory_with_require_probes(true);
+        let now = 1_700_000_000_000i64;
+
+        // Only CI, CD, Repository upstreams configured -> ModelRunner must report Degraded (never Live)
+        let ups = sample_upstreams();
+        let snap = reg.snapshot(&ups, false, Some(now));
+        assert_eq!(snap.overall_state, SubsystemHealthState::Degraded);
+        assert_eq!(snap.degraded_or_offline_count, 1);
+
+        let mr = snap
+            .subsystems
+            .iter()
+            .find(|s| s.id == PlatformSubsystemId::ModelRunner)
+            .unwrap();
+        assert_eq!(mr.state, SubsystemHealthState::Degraded);
+        assert_eq!(mr.upstream_health, None);
+        assert_eq!(
+            mr.summary,
+            "Model Runner upstream health probe not configured"
+        );
+
+        // All four required subsystems missing -> all four report Degraded with explicit message
+        let empty_snap = reg.snapshot(&[], false, Some(now));
+        assert_eq!(empty_snap.overall_state, SubsystemHealthState::Degraded);
+        assert_eq!(empty_snap.degraded_or_offline_count, 4);
+        for id in [
+            PlatformSubsystemId::Ci,
+            PlatformSubsystemId::Cd,
+            PlatformSubsystemId::Repository,
+            PlatformSubsystemId::ModelRunner,
+        ] {
+            let dto = empty_snap.subsystems.iter().find(|s| s.id == id).unwrap();
+            assert_eq!(dto.state, SubsystemHealthState::Degraded);
+            assert_eq!(
+                dto.summary,
+                format!(
+                    "{} upstream health probe not configured",
+                    id.display_label()
+                )
+            );
+        }
+
+        // Default (require_subsystem_probes = false) preserves backwards-compatible Live auto probe
+        let compat_reg = SubsystemStatusRegistry::in_memory();
+        let compat_snap = compat_reg.snapshot(&ups, false, Some(now));
+        assert_eq!(compat_snap.overall_state, SubsystemHealthState::Live);
+        let compat_mr = compat_snap
+            .subsystems
+            .iter()
+            .find(|s| s.id == PlatformSubsystemId::ModelRunner)
+            .unwrap();
+        assert_eq!(compat_mr.state, SubsystemHealthState::Live);
+        assert_eq!(compat_mr.summary, "Model Runner auto probe nominal");
     }
 
     #[test]
