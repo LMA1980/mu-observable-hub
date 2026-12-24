@@ -1448,6 +1448,8 @@ async fn test_ci_regressions_and_user_ci_exit_spans_excluded_from_runtime_proble
                     .into(),
         }])
         .unwrap();
+    // Explicitly invalidate the 2s problem-cards TTL cache so the new span is visible immediately.
+    store.invalidate_problem_cards_cache();
     let router2 = build_console_api_router(store.clone());
     let prob_resp2 = router2
         .oneshot(
@@ -1566,6 +1568,7 @@ async fn test_failing_test_surfaces_in_problems_and_clears_immediately_when_fixe
             mk_run(4, "job-2", "sha-2", "tests::test_beta", "failed"),
         ])
         .unwrap();
+    store.invalidate_problem_cards_cache();
     let resp2 = router
         .clone()
         .oneshot(
@@ -1589,6 +1592,7 @@ async fn test_failing_test_surfaces_in_problems_and_clears_immediately_when_fixe
             mk_run(6, "job-3", "sha-3", "tests::test_beta", "ok"),
         ])
         .unwrap();
+    store.invalidate_problem_cards_cache();
     let resp3 = router
         .clone()
         .oneshot(

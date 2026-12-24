@@ -753,6 +753,7 @@ pub struct HotDuckDbStore {
     dedup_cache: Arc<Mutex<DedupFifoCache>>,
     dirty_writes: Arc<AtomicU64>,
     write_seq: Arc<AtomicU64>,
+    exclusions_seq: Arc<AtomicU64>,
     last_flush_ms: Arc<AtomicU64>,
     flush_interval_ms: u64,
     event_tx: tokio::sync::broadcast::Sender<String>,
@@ -851,6 +852,7 @@ impl HotDuckDbStore {
             dedup_cache: Arc::new(Mutex::new(DedupFifoCache::default())),
             dirty_writes: Arc::new(AtomicU64::new(0)),
             write_seq: Arc::new(AtomicU64::new(0)),
+            exclusions_seq: Arc::new(AtomicU64::new(0)),
             last_flush_ms: Arc::new(AtomicU64::new(now_epoch_ms())),
             flush_interval_ms,
             event_tx,
@@ -903,6 +905,71 @@ impl HotDuckDbStore {
         self.write_seq.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// Returns the monotonic exclusions sequence counter for invalidating problem-card TTL caches
+    /// independently of continuous telemetry ingest.
+    #[must_use]
+    pub fn exclusions_seq(&self) -> u64 {
+        self.exclusions_seq.load(Ordering::Acquire)
+    }
+
+    /// Increments `exclusions_seq` and clears cached problem cards immediately.
+    pub fn invalidate_problem_cards_cache(&self) {
+        self.exclusions_seq.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut cache) = self.problem_cards_cache.lock() {
+            cache.exclusions_cache = None;
+            cache.entries.clear();
+        }
+    }
+
+    /// Returns the hot table name (`otel_spans`, `otel_logs`, `otel_metrics`) when the hot table
+    /// is non-empty and covers `cutoff_ts`, falling back to the unified cold+hot view otherwise.
+    pub(crate) fn select_time_range_source(
+        conn: &Connection,
+        hot_table: &str,
+        ts_col: &str,
+        unified_view: &str,
+        cutoff_ts: i64,
+    ) -> &'static str {
+        let sql = format!("SELECT MIN({ts_col}), COUNT(*) FROM {hot_table}");
+        if let Ok((min_hot_opt, count)) = conn.query_row(&sql, [], |r| {
+            Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, i64>(1)?))
+        }) {
+            if count > 0 && min_hot_opt.is_some_and(|min_hot| cutoff_ts >= min_hot) {
+                return match hot_table {
+                    "otel_spans" => "otel_spans",
+                    "otel_logs" => "otel_logs",
+                    "otel_metrics" => "otel_metrics",
+                    _ => unreachable!("unsupported hot table"),
+                };
+            }
+        }
+        match unified_view {
+            "v_traces" => "v_traces",
+            "v_logs" => "v_logs",
+            "v_metrics" => "v_metrics",
+            _ => unreachable!("unsupported unified view"),
+        }
+    }
+
+    /// Queries `MAX(ts_col)` from `hot_table` first, falling back to `unified_view` only if the
+    /// hot table is empty or returns `0`.
+    pub(crate) fn query_max_timestamp_hot_first(
+        conn: &Connection,
+        hot_table: &str,
+        ts_col: &str,
+        unified_view: &str,
+    ) -> i64 {
+        let hot_sql = format!("SELECT COALESCE(MAX({ts_col}), 0) FROM {hot_table}");
+        if let Ok(ts) = conn.query_row(&hot_sql, [], |r| r.get::<_, i64>(0)) {
+            if ts > 0 {
+                return ts;
+            }
+        }
+        let view_sql = format!("SELECT COALESCE(MAX({ts_col}), 0) FROM {unified_view}");
+        conn.query_row(&view_sql, [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+    }
+
     pub(crate) fn cached_or_compute_problem_cards<F>(
         &self,
         window_secs: u64,
@@ -916,7 +983,7 @@ impl HotDuckDbStore {
             -> Result<Vec<crate::analytics::causal::CausalProblemCard>, MuObserveError>,
     {
         let try_cache_hit = || -> Option<Vec<crate::analytics::causal::CausalProblemCard>> {
-            let seq = self.write_seq();
+            let seq = self.exclusions_seq();
             let env_fp =
                 crate::analytics::exclusions::MonitoringExclusions::from_env().fingerprint();
             let cache = self.problem_cards_cache.lock().ok()?;
@@ -946,7 +1013,7 @@ impl HotDuckDbStore {
             return Ok(cards);
         }
 
-        let seq_before = self.write_seq();
+        let seq_before = self.exclusions_seq();
         let env_fp = crate::analytics::exclusions::MonitoringExclusions::from_env().fingerprint();
         let cached_exclusions = {
             let cache = self
@@ -990,7 +1057,7 @@ impl HotDuckDbStore {
         }
 
         let cards = compute_fn(&exclusions)?;
-        let seq_after = self.write_seq();
+        let seq_after = self.exclusions_seq();
         if seq_after == seq_before {
             if let Ok(mut cache) = self.problem_cards_cache.lock() {
                 cache.entries.retain(|k, v| {
@@ -4857,5 +4924,78 @@ mod tests {
         }
         assert!(!snap.exists(), "snapshot file must be deleted on Drop");
         assert!(!wal.exists(), "snapshot wal file must be deleted on Drop");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_problem_cards_cache_survives_write_seq_and_invalidates_on_exclusions_seq() {
+        let store = HotDuckDbStore::open_in_memory().expect("open in memory");
+        let make_card = |id: &str| crate::analytics::causal::CausalProblemCard {
+            problem_id: id.to_string(),
+            title: format!("Test problem {id}"),
+            severity: "warning".to_string(),
+            status: "OPEN".to_string(),
+            category: "latency_regression".to_string(),
+            impacted_entity: "demo-svc".to_string(),
+            slo_metric: "p95=450ms".to_string(),
+            root_cause_service: "demo-svc".to_string(),
+            root_cause_trace_id: None,
+            root_cause_span_id: None,
+            causal_chain: vec!["demo-svc".to_string()],
+            confidence_score: 0.9,
+            root_cause_error_message: None,
+            artifact_digest: None,
+            detected_at_ms: 1_700_000_000_000,
+            summary: "synthetic cache test".to_string(),
+            burn_rate_bp: 200,
+            affected_services: vec!["demo-svc".to_string()],
+            ai_diagnosis: None,
+            maintenance_suppressed: None,
+            maintenance_subsystem: None,
+            maintenance_state: None,
+        };
+
+        let mut compute_calls = 0u32;
+        let first = store
+            .cached_or_compute_problem_cards(3600, false, |_| {
+                compute_calls += 1;
+                Ok(vec![make_card("PROB-CACHE-1")])
+            })
+            .expect("first compute");
+        assert_eq!(compute_calls, 1);
+        assert_eq!(first[0].problem_id, "PROB-CACHE-1");
+
+        // Continuous telemetry ingest bumps write_seq, which must NOT invalidate cached cards.
+        let excl_seq_before = store.exclusions_seq();
+        store.bump_write_seq();
+        assert_eq!(store.exclusions_seq(), excl_seq_before);
+
+        let second = store
+            .cached_or_compute_problem_cards(3600, false, |_| {
+                compute_calls += 1;
+                Ok(vec![make_card("PROB-CACHE-STALE-MISS")])
+            })
+            .expect("cached hit after bump_write_seq");
+        assert_eq!(
+            compute_calls, 1,
+            "bump_write_seq must not bust problem-cards TTL cache"
+        );
+        assert_eq!(second[0].problem_id, "PROB-CACHE-1");
+
+        // Exclusions invalidation bumps exclusions_seq and clears cached cards immediately.
+        store.invalidate_problem_cards_cache();
+        assert_eq!(store.exclusions_seq(), excl_seq_before + 1);
+
+        let third = store
+            .cached_or_compute_problem_cards(3600, false, |_| {
+                compute_calls += 1;
+                Ok(vec![make_card("PROB-CACHE-2")])
+            })
+            .expect("recompute after invalidate_problem_cards_cache");
+        assert_eq!(
+            compute_calls, 2,
+            "invalidate_problem_cards_cache must force immediate recomputation"
+        );
+        assert_eq!(third[0].problem_id, "PROB-CACHE-2");
     }
 }

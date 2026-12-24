@@ -385,6 +385,7 @@ impl MonitoringExclusions {
             latest_completed_json: None,
             latest_completed_queued_us: None,
         }])?;
+        store.invalidate_problem_cards_cache();
         Ok(())
     }
 
@@ -441,6 +442,7 @@ impl MonitoringExclusions {
             .map(|a| redactor.redact_str(a));
 
         Self::save_persisted(store, &persisted)?;
+        store.invalidate_problem_cards_cache();
         Ok(Self::resolve_status(store))
     }
 
